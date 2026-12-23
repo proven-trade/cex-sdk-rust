@@ -1,0 +1,28 @@
+[package]
+name = "cex-binance"
+description = "Binance USD-M futures adapter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cex-core.workspace = true
+cex-runtime.workspace = true
+fastrand.workspace = true
+hmac.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+cex-testkit.workspace = true
+rust_decimal.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

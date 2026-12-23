@@ -10,7 +10,7 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, sleep_until};
 
 /// Longest accepted block. Binance bans addresses for up to three days.
-const MAX_BLOCK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+pub(crate) const MAX_BLOCK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// One rolling-window limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +33,8 @@ pub struct Charge {
 
 impl Charge {
     /// Creates a charge of `units` against the limit named `key`. Limits that
-    /// apply per account need the account in their name.
+    /// apply per account need the account in their name. Use a label for it, not
+    /// the account number.
     pub fn new(key: impl Into<Arc<str>>, units: u32) -> Self {
         Self {
             key: key.into(),
@@ -140,15 +141,16 @@ impl State {
         let now = Instant::now();
         let mut ready = now;
         for (key, units) in needs {
-            let bucket = self.buckets.get_mut(key).ok_or_else(|| {
-                Error::new(ErrorKind::Validation, format!("unknown rate limit `{key}`"))
-            })?;
+            let bucket = self
+                .buckets
+                .get_mut(key)
+                .ok_or_else(|| Error::new(ErrorKind::Validation, "unknown rate limit"))?;
             bucket.expire(now);
             let ceiling = bucket.ceiling(priority);
             if *units > ceiling {
                 return Err(Error::new(
                     ErrorKind::Validation,
-                    format!("a request of {units} units can never fit the rate limit `{key}`"),
+                    "the request can never fit the rate limit",
                 ));
             }
             ready = ready.max(bucket.ready_at(*units, ceiling, now));

@@ -1,0 +1,318 @@
+//! Products and public market data.
+
+use cex_core::{
+    Candle, CandleRequest, Error, ErrorKind, InstrumentCatalog, InstrumentId, Interval, Level,
+    MarketData, Money, OrderBook, PerpInstrument, Price, Qty, SessionState, Side, Ticker,
+    Timestamp, Trade, TradingSessions,
+};
+use serde::Deserialize;
+
+use crate::client::{Query, Usdm};
+use crate::error::decode;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExchangeInfo {
+    rate_limits: Vec<RateLimit>,
+    symbols: Vec<Symbol>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RateLimit {
+    rate_limit_type: String,
+    interval: String,
+    interval_num: u32,
+    limit: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Symbol {
+    symbol: String,
+    contract_type: String,
+    status: String,
+    base_asset: String,
+    quote_asset: String,
+    margin_asset: String,
+    filters: Vec<Filter>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Filter {
+    filter_type: String,
+    tick_size: Option<Price>,
+    step_size: Option<Qty>,
+    min_qty: Option<Qty>,
+    notional: Option<Money>,
+}
+
+#[derive(Deserialize)]
+struct TickerWire {
+    price: Price,
+    time: Option<i64>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LevelWire(Price, Qty);
+
+impl From<LevelWire> for Level {
+    fn from(LevelWire(price, qty): LevelWire) -> Self {
+        Self { price, qty }
+    }
+}
+
+#[derive(Deserialize)]
+struct Depth {
+    #[serde(rename = "T")]
+    time: Option<i64>,
+    bids: Vec<LevelWire>,
+    asks: Vec<LevelWire>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TradeWire {
+    id: i64,
+    price: Price,
+    qty: Qty,
+    time: i64,
+    is_buyer_maker: bool,
+}
+
+#[derive(Deserialize)]
+struct CandleWire(
+    i64,
+    Price,
+    Price,
+    Price,
+    Price,
+    Qty,
+    serde::de::IgnoredAny,
+    serde::de::IgnoredAny,
+    serde::de::IgnoredAny,
+    serde::de::IgnoredAny,
+    serde::de::IgnoredAny,
+    serde::de::IgnoredAny,
+);
+
+impl Symbol {
+    fn is_perpetual(&self) -> bool {
+        matches!(
+            self.contract_type.as_str(),
+            "PERPETUAL" | "TRADIFI_PERPETUAL"
+        )
+    }
+
+    fn is_trading(&self) -> bool {
+        self.status == "TRADING"
+    }
+}
+
+impl Usdm {
+    async fn exchange_info(&self) -> Result<Vec<Symbol>, Error> {
+        let body = self.get("/fapi/v1/exchangeInfo", Query::new(), 1).await?;
+        let info: ExchangeInfo = decode(&body)?;
+        for rule in &info.rate_limits {
+            let kind = rule.rate_limit_type.as_str();
+            match (kind, rule.interval.as_str(), rule.interval_num) {
+                ("REQUEST_WEIGHT", "MINUTE", 1) => self.set_weight_limit(rule.limit),
+                ("ORDERS", "SECOND", 10) => self.set_order_limit_10s(rule.limit),
+                ("ORDERS", "MINUTE", 1) => self.set_order_limit_1m(rule.limit),
+                _ => {}
+            }
+        }
+        let mut symbols = info.symbols;
+        symbols.retain(Symbol::is_perpetual);
+        Ok(symbols)
+    }
+
+    /// Returns `None` when the venue published no usable order rules.
+    fn perpetual(&self, symbol: Symbol, now: Timestamp) -> Option<PerpInstrument> {
+        let filter = |kind: &str| symbol.filters.iter().find(|f| f.filter_type == kind);
+        let lot = filter("LOT_SIZE")?;
+        let tick = filter("PRICE_FILTER")?.tick_size?;
+        let step = lot.step_size?;
+        if tick <= Price::ZERO || step <= Qty::ZERO {
+            return None;
+        }
+        Some(PerpInstrument {
+            tick,
+            step,
+            min_qty: lot.min_qty?,
+            min_notional: filter("MIN_NOTIONAL").and_then(|filter| filter.notional),
+            id: InstrumentId::new(self.inner.venue.clone(), symbol.symbol),
+            base: symbol.base_asset,
+            quote: symbol.quote_asset,
+            settle: symbol.margin_asset,
+            updated_at: now,
+        })
+    }
+}
+
+fn not_listed(code: &str) -> Error {
+    let message = format!("{code} is not a tradable perpetual");
+    Error::new(ErrorKind::NotFound, message)
+}
+
+impl InstrumentCatalog for Usdm {
+    async fn instruments(&self) -> Result<Vec<PerpInstrument>, Error> {
+        let symbols = self.exchange_info().await?;
+        let now = self.now();
+        let mut instruments = Vec::with_capacity(symbols.len());
+        for symbol in symbols.into_iter().filter(Symbol::is_trading) {
+            let code = symbol.symbol.clone();
+            match self.perpetual(symbol, now) {
+                Some(instrument) => instruments.push(instrument),
+                None => tracing::warn!(code, "skipped an instrument without usable order rules"),
+            }
+        }
+        Ok(instruments)
+    }
+
+    async fn instrument(&self, code: &str) -> Result<PerpInstrument, Error> {
+        let symbols = self.exchange_info().await?;
+        symbols
+            .into_iter()
+            .find(|symbol| symbol.symbol == code && symbol.is_trading())
+            .and_then(|symbol| self.perpetual(symbol, self.now()))
+            .ok_or_else(|| not_listed(code))
+    }
+}
+
+impl TradingSessions for Usdm {
+    async fn session(&self, id: &InstrumentId) -> Result<SessionState, Error> {
+        let code = self.symbol(id)?;
+        let symbols = self.exchange_info().await?;
+        let symbol = symbols
+            .iter()
+            .find(|symbol| symbol.symbol == code)
+            .ok_or_else(|| not_listed(code))?;
+        Ok(match symbol.status.as_str() {
+            "TRADING" => SessionState::Open,
+            "PENDING_TRADING" | "PRE_SETTLE" | "SETTLING" | "CLOSE" => {
+                SessionState::Closed { next_open: None }
+            }
+            _ => SessionState::Unknown,
+        })
+    }
+}
+
+impl MarketData for Usdm {
+    async fn ticker(&self, id: &InstrumentId) -> Result<Ticker, Error> {
+        let query = Query::new().with("symbol", self.symbol(id)?);
+        let body = self.get("/fapi/v2/ticker/price", query, 1).await?;
+        let ticker: TickerWire = decode(&body)?;
+        Ok(Ticker {
+            instrument: id.clone(),
+            last: ticker.price,
+            time: ticker.time.map(Timestamp),
+        })
+    }
+
+    async fn order_book(&self, id: &InstrumentId, depth: usize) -> Result<OrderBook, Error> {
+        require_positive(depth)?;
+        let (limit, weight) = match depth {
+            ..=5 => (5, 2),
+            ..=10 => (10, 2),
+            ..=20 => (20, 2),
+            ..=50 => (50, 2),
+            ..=100 => (100, 5),
+            ..=500 => (500, 10),
+            _ => (1000, 20),
+        };
+        let query = Query::new()
+            .with("symbol", self.symbol(id)?)
+            .with("limit", limit);
+        let body = self.get("/fapi/v1/depth", query, weight).await?;
+        let book: Depth = decode(&body)?;
+        let top = |levels: Vec<LevelWire>| levels.into_iter().take(depth).map(Level::from);
+        Ok(OrderBook {
+            instrument: id.clone(),
+            bids: top(book.bids).collect(),
+            asks: top(book.asks).collect(),
+            time: book.time.map(Timestamp),
+        })
+    }
+
+    async fn recent_trades(&self, id: &InstrumentId, limit: usize) -> Result<Vec<Trade>, Error> {
+        require_positive(limit)?;
+        let query = Query::new()
+            .with("symbol", self.symbol(id)?)
+            .with("limit", limit.min(1000));
+        let body = self.get("/fapi/v1/trades", query, 5).await?;
+        let trades: Vec<TradeWire> = decode(&body)?;
+        let newest_first = trades.into_iter().rev().map(|trade| Trade {
+            instrument: id.clone(),
+            id: Some(trade.id.to_string()),
+            price: trade.price,
+            qty: trade.qty,
+            taker: Some(taker(trade.is_buyer_maker)),
+            time: Timestamp(trade.time),
+        });
+        Ok(newest_first.collect())
+    }
+
+    async fn candles(
+        &self,
+        id: &InstrumentId,
+        request: CandleRequest,
+    ) -> Result<Vec<Candle>, Error> {
+        require_positive(request.limit)?;
+        let interval = match request.interval {
+            Interval::M1 => "1m",
+            Interval::M3 => "3m",
+            Interval::M5 => "5m",
+            Interval::M15 => "15m",
+            Interval::M30 => "30m",
+            Interval::H1 => "1h",
+            Interval::H4 => "4h",
+            Interval::D1 => "1d",
+            Interval::W1 => "1w",
+            _ => return Err(Error::unsupported("this candle length is not available")),
+        };
+        let limit = request.limit.min(1500);
+        let weight = match limit {
+            ..100 => 1,
+            ..500 => 2,
+            ..=1000 => 5,
+            _ => 10,
+        };
+        let mut query = Query::new()
+            .with("symbol", self.symbol(id)?)
+            .with("interval", interval)
+            .with("limit", limit);
+        if let Some(before) = request.before {
+            query = query.with("endTime", before.0.saturating_sub(1));
+        }
+        let body = self.get("/fapi/v1/klines", query, weight).await?;
+        let candles: Vec<CandleWire> = decode(&body)?;
+        let candle = |c: CandleWire| Candle {
+            start: Timestamp(c.0),
+            open: c.1,
+            high: c.2,
+            low: c.3,
+            close: c.4,
+            volume: c.5,
+        };
+        Ok(candles.into_iter().map(candle).collect())
+    }
+}
+
+/// Side of the order that took liquidity.
+pub(crate) fn taker(buyer_is_maker: bool) -> Side {
+    if buyer_is_maker {
+        Side::Sell
+    } else {
+        Side::Buy
+    }
+}
+
+fn require_positive(count: usize) -> Result<(), Error> {
+    if count == 0 {
+        let message = "at least one entry must be requested";
+        return Err(Error::new(ErrorKind::Validation, message));
+    }
+    Ok(())
+}

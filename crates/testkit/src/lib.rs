@@ -2,5 +2,6 @@
 
 pub mod conformance;
 mod fake;
+pub mod mock;
 
 pub use fake::{EquityProfile, FakeEquity, FakePerp, FakeVenue, Fault, PerpProfile, Profile};

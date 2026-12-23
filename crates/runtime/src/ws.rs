@@ -30,6 +30,8 @@ use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config};
 
+use crate::limit::MAX_BLOCK;
+
 /// A boxed future that borrows nothing.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -302,7 +304,7 @@ impl<H: WsHandler> Session<H> {
             }
             let delay = backoff
                 .mul_f64(0.5 + fastrand::f64() / 2.0)
-                .max(error.retry_after.unwrap_or_default());
+                .max(error.retry_after.unwrap_or_default().min(MAX_BLOCK));
             tracing::warn!(%error, ?delay, "WebSocket session interrupted, reconnecting");
             self.reporting_lag(sleep(delay)).await;
             backoff = (backoff * 2).min(self.config.max_backoff);
