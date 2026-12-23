@@ -140,6 +140,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cex-book"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "proptest",
+ "rust_decimal",
+]
+
+[[package]]
 name = "cex-core"
 version = "0.0.0"
 dependencies = [
