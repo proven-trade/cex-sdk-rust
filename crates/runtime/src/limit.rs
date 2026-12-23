@@ -7,6 +7,9 @@ use std::time::Duration;
 use cex_core::{Error, ErrorKind};
 use tokio::time::Instant;
 
+/// Longest accepted block. Binance bans addresses for up to three days.
+const MAX_BLOCK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
 /// One rolling-window limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rule {
@@ -134,9 +137,9 @@ impl Limiter {
     }
 
     /// Stops all requests against a limit for a while. Never shortens an
-    /// earlier block.
+    /// earlier block, and caps the duration at a week.
     pub fn block(&self, key: &'static str, duration: Duration) {
-        let until = Instant::now() + duration;
+        let until = Instant::now() + duration.min(MAX_BLOCK);
         if let Some(bucket) = self.lock().get_mut(key) {
             bucket.blocked_until = bucket.blocked_until.max(Some(until));
         }
@@ -342,5 +345,13 @@ mod tests {
         let start = Instant::now();
         take(&limiter, 1, Priority::Query, 5_000).await.unwrap();
         assert!(start.elapsed() >= Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn absurd_blocks_are_capped() {
+        let limiter = limiter(10, 0);
+        limiter.block("a", Duration::MAX);
+        let error = take(&limiter, 1, Priority::Query, 0).await.unwrap_err();
+        assert_eq!(error.retry_after, Some(MAX_BLOCK));
     }
 }

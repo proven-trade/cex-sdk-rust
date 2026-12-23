@@ -302,3 +302,12 @@ async fn uses_the_configured_local_address() {
         }
     }
 }
+
+#[tokio::test]
+async fn an_unlimited_timeout_is_accepted() {
+    let server = Server::start(vec![OK]).await;
+    let build = || Ok(Request::get(server.url()));
+    let (executor, _) = executor();
+    let response = executor.query(CHARGE, Duration::MAX, build).await.unwrap();
+    assert_eq!(response.status, 200);
+}

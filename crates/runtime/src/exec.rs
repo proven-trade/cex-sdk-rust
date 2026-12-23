@@ -45,7 +45,7 @@ impl Executor {
         timeout: Duration,
         build: impl Fn() -> Result<Request, Error>,
     ) -> Result<Response, Error> {
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         let first = self
             .attempt(charges, Priority::Query, deadline, &build)
             .await;
@@ -86,7 +86,7 @@ impl Executor {
         timeout: Duration,
         build: impl FnOnce() -> Result<Request, Error>,
     ) -> Result<Response, SendFailure> {
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         self.attempt(charges, priority, deadline, build)
             .await
             .map_err(|failure| match failure {
@@ -120,6 +120,13 @@ impl Executor {
         }
         Ok(response)
     }
+}
+
+/// Longest accepted timeout, so that adding it to the current time is safe.
+const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn deadline_after(timeout: Duration) -> Instant {
+    Instant::now() + timeout.min(MAX_TIMEOUT)
 }
 
 enum Attempt {
