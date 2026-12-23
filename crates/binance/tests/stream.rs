@@ -12,7 +12,7 @@ use cex_core::{
     OrderBook, Side, Timestamp,
 };
 use cex_testkit::mock::{MockServer, MockSocket, Reply};
-use common::{btc, client};
+use common::{btc, client, fixed};
 use futures_util::StreamExt;
 use tokio::time::timeout;
 
@@ -157,6 +157,8 @@ async fn keeps_updates_that_arrive_before_the_snapshot() {
 async fn replaces_a_snapshot_that_is_too_old() {
     let (_server, mut socket, mut events) = synced(&[AT_100, AT_200]).await;
     socket.send(update(195, 205, 190, 3)).await;
+    // The first book was outdated, so nobody may go on using it.
+    expect_gap(&mut events, GapReason::Sequence, Some(btc())).await;
     assert_eq!(next_book(&mut events).await.bids.len(), 2);
 }
 
@@ -273,4 +275,80 @@ async fn streams_from_both_environments() {
             .unwrap_or_else(|_| panic!("{environment:?}: {books} books, {trades} trades"));
     };
     tokio::join!(check(Environment::Live), check(Environment::Testnet));
+}
+
+/// Reports are only complete when both connections work.
+#[tokio::test]
+async fn merged_channels_reconnect_together() {
+    let server = venue(&[AT_100]).await;
+    let channels = [MarketChannel::Book, MarketChannel::Trades];
+    let mut events = client(&server)
+        .market_events(&[btc()], &channels)
+        .await
+        .unwrap();
+    let (one, two) = (server.accept().await, server.accept().await);
+    assert!(matches!(next(&mut events).await, MarketEvent::Book(_)));
+    drop((one, two));
+    expect_gap(&mut events, GapReason::Disconnected, None).await;
+    let _sockets = (server.accept().await, server.accept().await);
+    // The second loss may be noticed after the first connection has returned,
+    // but the two states always alternate.
+    let mut connected = false;
+    while let Ok(event) = timeout(Duration::from_millis(500), events.next()).await {
+        match event.unwrap().unwrap() {
+            MarketEvent::Book(_) => {}
+            MarketEvent::Gap { reason, .. } => {
+                let expected = match connected {
+                    true => GapReason::Disconnected,
+                    false => GapReason::Reconnected,
+                };
+                assert_eq!(reason, expected);
+                connected = !connected;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(connected);
+}
+
+/// Loading many books must leave room for other queries.
+#[tokio::test]
+async fn paces_snapshots() {
+    let symbols: Vec<String> = (0..200).map(|index| format!("S{index}USDT")).collect();
+    let listed: Vec<_> = symbols
+        .iter()
+        .map(|symbol| {
+            format!(
+                r#"{{"symbol":"{symbol}","contractType":"PERPETUAL","status":"TRADING",
+                "baseAsset":"S","quoteAsset":"USDT","marginAsset":"USDT","filters":[]}}"#
+            )
+        })
+        .collect();
+    let info = format!(r#"{{"rateLimits":[],"symbols":[{}]}}"#, listed.join(","));
+    let server = MockServer::start(move |request| match request.path.as_str() {
+        "/fapi/v1/exchangeInfo" => Reply::new(200, info.clone()),
+        _ => Reply::new(200, AT_100.1),
+    })
+    .await;
+    let ids: Vec<_> = symbols
+        .iter()
+        .map(|symbol| InstrumentId::new(Environment::Testnet.venue_id(), symbol.as_str()))
+        .collect();
+    let _events = client(&server).market_events(&ids, BOOK).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    // Three quarters of the weight of one minute.
+    assert_eq!(server.requests_to("GET", "/fapi/v1/depth").len(), 90);
+}
+
+#[tokio::test]
+async fn refuses_instruments_that_do_not_trade() {
+    let server = fixed(
+        200,
+        r#"{"rateLimits":[],"symbols":[{"symbol":"BTCUSDT","contractType":"PERPETUAL",
+        "status":"SETTLING","baseAsset":"BTC","quoteAsset":"USDT","marginAsset":"USDT",
+        "filters":[]}]}"#,
+    )
+    .await;
+    let result = client(&server).market_events(&[btc()], TRADES).await;
+    assert_eq!(result.err().unwrap().kind, ErrorKind::Unavailable);
 }

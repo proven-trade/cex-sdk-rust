@@ -16,11 +16,13 @@ pub type EventStream<T> = Pin<Box<dyn Stream<Item = Result<T, Error>> + Send>>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum GapReason {
-    /// The connection was lost. Nothing arrives until [`GapReason::Reconnected`].
+    /// A connection was lost. Some or all events are missing until
+    /// [`GapReason::Reconnected`].
     Disconnected,
     /// The subscription is active again. Query now what happened in between.
     Reconnected,
-    /// The consumer was too slow and events were discarded.
+    /// The consumer was too slow and events were discarded, including other
+    /// gaps. The connection is up unless [`GapReason::Disconnected`] follows.
     Lagged,
     /// A sequence number was skipped.
     Sequence,

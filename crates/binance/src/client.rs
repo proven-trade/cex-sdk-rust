@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use cex_core::{Error, ErrorKind, InstrumentId, PerpInstrument, Timestamp, Venue, VenueId};
 use cex_runtime::{
-    Bytes, Charge, Clock, Executor, Http, HttpConfig, Limiter, Request, Response, Rule,
+    Bytes, Charge, Clock, Executor, Http, HttpConfig, Limiter, Priority, Request, Response, Rule,
 };
 use secrecy::SecretString;
 
 use crate::error;
+use crate::market::Listing;
 use crate::private::SyncState;
 use crate::trade::UsdmOptions;
 
@@ -133,6 +134,8 @@ impl Config {
 pub(crate) struct Limits {
     /// Request weight, counted per IP address.
     pub(crate) weight: Arc<str>,
+    /// Part of the weight that order book snapshots may use.
+    pub(crate) snapshots: Arc<str>,
     /// Orders, counted per account.
     pub(crate) orders_10s: Arc<str>,
     pub(crate) orders_1m: Arc<str>,
@@ -145,8 +148,8 @@ pub(crate) struct Inner {
     pub(crate) limits: Limits,
     pub(crate) clock: Clock,
     pub(crate) sync: SyncState,
-    /// Settlement asset by symbol, learned from the product list.
-    pub(crate) settlement: RwLock<HashMap<String, String>>,
+    /// Perpetuals by symbol, learned from the product list.
+    pub(crate) listings: RwLock<HashMap<String, Listing>>,
 }
 
 /// Binance USDⓈ-M futures client. Clones share one connection pool.
@@ -191,6 +194,7 @@ impl Usdm {
             .map_or("", |credentials| &credentials.account);
         let limits = Limits {
             weight: format!("{venue}:weight:{route}").into(),
+            snapshots: format!("{venue}:snapshots:{route}").into(),
             orders_10s: format!("{venue}:orders-10s:{account}").into(),
             orders_1m: format!("{venue}:orders-1m:{account}").into(),
         };
@@ -203,7 +207,7 @@ impl Usdm {
                 limits,
                 clock: Clock::new(),
                 sync: SyncState::default(),
-                settlement: RwLock::default(),
+                listings: RwLock::default(),
             }),
         };
         client.set_weight_limit(2400);
@@ -214,8 +218,9 @@ impl Usdm {
 
     pub(crate) fn set_weight_limit(&self, limit: u32) {
         // Cancellations and order lookups must get through a burst of queries.
-        let reserve = (limit / 10).min(100);
-        self.set_limit(&self.inner.limits.weight, limit, MINUTE, reserve);
+        let limits = &self.inner.limits;
+        self.set_limit(&limits.weight, limit, MINUTE, limit / 10);
+        self.set_limit(&limits.snapshots, limit / 4 * 3, MINUTE, 0);
     }
 
     pub(crate) fn set_order_limit_10s(&self, limit: u32) {
@@ -255,11 +260,22 @@ impl Usdm {
 
     /// Fetches public data.
     pub(crate) async fn get(&self, path: &str, query: Query, weight: u32) -> Result<Bytes, Error> {
+        self.get_charged(path, query, &[self.weight(weight)]).await
+    }
+
+    pub(crate) async fn get_charged(
+        &self,
+        path: &str,
+        query: Query,
+        charges: &[Charge],
+    ) -> Result<Bytes, Error> {
         let url = query.url(&self.inner.config.endpoints.rest, path);
         let build = || Ok(Request::get(url.clone()));
-        let charges = [self.weight(weight)];
         let timeout = self.inner.config.timeout;
-        let response = self.inner.executor.query(&charges, timeout, build).await?;
+        let executor = &self.inner.executor;
+        let response = executor
+            .query(charges, Priority::Query, timeout, build)
+            .await?;
         self.accept(response)
     }
 

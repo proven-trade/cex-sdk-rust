@@ -32,7 +32,8 @@ pub struct Charge {
 }
 
 impl Charge {
-    /// Creates a charge of `units` against the limit named `key`. Limits that
+    /// Creates a charge of `units` against the limit named `key`. A charge of
+    /// zero units needs no room, but still respects a block. Limits that
     /// apply per account need the account in their name. Use a label for it, not
     /// the account number.
     pub fn new(key: impl Into<Arc<str>>, units: u32) -> Self {
@@ -45,6 +46,11 @@ impl Charge {
     /// Returns the name of the limit.
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    /// Returns the cost.
+    pub fn units(&self) -> u32 {
+        self.units
     }
 }
 
@@ -95,6 +101,9 @@ impl Bucket {
     /// Earliest time at which `units` fit under `ceiling`.
     fn ready_at(&self, units: u32, ceiling: u32, now: Instant) -> Instant {
         let mut ready = self.blocked_until.map_or(now, |until| until.max(now));
+        if units == 0 {
+            return ready;
+        }
         let mut total = self.total();
         for (at, freed) in &self.used {
             if total.saturating_add(units) <= ceiling {
@@ -158,7 +167,9 @@ impl State {
         let behind = self.waiters.iter().any(|waiter| {
             let first = waiter.priority > priority
                 || (waiter.priority == priority && id.is_none_or(|id| waiter.id < id));
-            let shares = |(key, _): &(Arc<str>, u32)| needs.iter().any(|need| need.0 == *key);
+            let shares = |(key, units): &(Arc<str>, u32)| {
+                *units > 0 && needs.iter().any(|need| need.0 == *key && need.1 > 0)
+            };
             first && waiter.needs.iter().any(shares)
         });
         if behind {
@@ -167,7 +178,7 @@ impl State {
         if ready > now {
             return Ok(Turn::At(ready));
         }
-        for (key, units) in needs {
+        for (key, units) in needs.iter().filter(|need| need.1 > 0) {
             if let Some(bucket) = self.buckets.get_mut(key) {
                 bucket.used.push_back((now, *units));
             }
@@ -525,5 +536,21 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn free_requests_only_respect_blocks() {
+        let limiter = limiter(1, 0);
+        let take = async |units, wait| {
+            let deadline = Instant::now() + Duration::from_millis(wait);
+            let charges = [Charge::new("a", units)];
+            limiter.acquire(&charges, Priority::Query, deadline).await
+        };
+        take(1, 0).await.unwrap();
+        take(0, 0).await.unwrap();
+        assert!(take(1, 0).await.is_err());
+        limiter.block("a", Duration::from_secs(5));
+        assert!(take(0, 4_000).await.is_err());
+        take(0, 6_000).await.unwrap();
     }
 }

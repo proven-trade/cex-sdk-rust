@@ -2,7 +2,7 @@
 
 use cex_core::{
     ClientOrderId, Error, Instrument, InstrumentId, OrderKind, PerpInstrument, PositionEffect,
-    Price, Qty, Rounding, Side, Timestamp, ValidationError,
+    Price, Qty, Rounding, Side, Timestamp, ValidationError, VenueId,
 };
 use cex_runtime::Priority;
 use rust_decimal::Decimal;
@@ -86,9 +86,18 @@ impl AlgoRequest {
     }
 }
 
-/// Identifies a conditional order.
+/// Identifies a conditional order at one venue.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum AlgoRef {
+pub struct AlgoRef {
+    /// Venue that has the order. Clients of other environments refuse it.
+    pub venue: VenueId,
+    /// Identifier.
+    pub id: AlgoId,
+}
+
+/// Identifier of a conditional order.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AlgoId {
     /// By the identifier of the venue.
     Id(i64),
     /// By your own identifier.
@@ -214,7 +223,11 @@ impl Native {
             .await
             .and_then(|body| decode::<AlgoWire>(&body).map_err(Failure::Unknown))
             .map(|wire| self.algo_from(wire));
-        outcome(result, AlgoRef::ClientId(id))
+        let reference = AlgoRef {
+            venue: client.inner.venue.clone(),
+            id: AlgoId::ClientId(id),
+        };
+        outcome(result, reference)
     }
 
     /// Fetches a conditional order.
@@ -223,10 +236,11 @@ impl Native {
     ///
     /// Fails with [`NotFound`](cex_core::ErrorKind::NotFound) when the venue does not know it.
     pub async fn algo_order(&self, reference: &AlgoRef) -> Result<AlgoOrder, Error> {
-        let query = by_reference(reference);
+        let query = self.by_reference(reference)?;
+        // This resolves unknown outcomes, so it may use the reserve.
         let body = self
             .client
-            .signed(Method::Get, ALGO_ORDER, query, 1)
+            .signed_with(Priority::Order, Method::Get, ALGO_ORDER, query, 1)
             .await?;
         Ok(self.algo_from(decode(&body)?))
     }
@@ -252,7 +266,10 @@ impl Native {
 
     /// Cancels a conditional order that has not triggered yet.
     pub async fn cancel_algo(&self, reference: &AlgoRef) -> AlgoOutcome<()> {
-        let query = by_reference(reference);
+        let query = match self.by_reference(reference) {
+            Ok(query) => query,
+            Err(error) => return AlgoOutcome::NotSent(error),
+        };
         let charges = [self.client.weight(1)];
         let result = self
             .client
@@ -338,6 +355,18 @@ impl Native {
         Ok(query.with("clientAlgoId", id))
     }
 
+    fn by_reference(&self, reference: &AlgoRef) -> Result<Query, Error> {
+        let venue = &self.client.inner.venue;
+        if reference.venue != *venue {
+            let message = format!("the order belongs to {}, not to {venue}", reference.venue);
+            return Err(ValidationError::Other(message).into());
+        }
+        Ok(match &reference.id {
+            AlgoId::Id(id) => Query::new().with("algoId", id),
+            AlgoId::ClientId(id) => Query::new().with("clientAlgoId", id),
+        })
+    }
+
     fn algo_from(&self, wire: AlgoWire) -> AlgoOrder {
         let venue = &self.client.inner.venue;
         AlgoOrder {
@@ -366,13 +395,6 @@ fn check_trigger(instrument: &PerpInstrument, price: Price) -> Result<(), Error>
         return Err(ValidationError::PriceIncrement { price, tick }.into());
     }
     Ok(())
-}
-
-fn by_reference(reference: &AlgoRef) -> Query {
-    match reference {
-        AlgoRef::Id(id) => Query::new().with("algoId", id),
-        AlgoRef::ClientId(id) => Query::new().with("clientAlgoId", id),
-    }
 }
 
 fn outcome<T>(result: Result<T, Failure>, reference: AlgoRef) -> AlgoOutcome<T> {

@@ -48,7 +48,8 @@ pub(crate) fn refusal(response: &Response) -> Failure {
         // The venue lost track of the request itself.
         (_, Some("-1000" | "-1001" | "-1006" | "-1007")) | (408, _) => false,
         (_, Some("-1008")) => true,
-        (500.., _) => error.message == "Service Unavailable.",
+        (503, _) => error.message == "Service Unavailable.",
+        (500.., _) => false,
         _ => true,
     };
     if definite {

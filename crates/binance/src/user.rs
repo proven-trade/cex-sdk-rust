@@ -6,10 +6,9 @@ use std::time::Duration;
 use cex_core::{
     Error, ErrorKind, EventStream, Fill, GapReason, OrderEvent, OrderEvents, Price, Qty, Timestamp,
 };
-use cex_runtime::ws::{
-    BoxFuture, Outbox, Subscribed, WsConfig, WsHandler, WsMessage, WsTarget, spawn,
-};
+use cex_runtime::ws::{BoxFuture, Outbox, Subscribed, WsConfig, WsHandler, WsMessage, WsTarget};
 use serde::Deserialize;
+use tokio::time::sleep;
 
 use crate::client::{Query, Usdm};
 use crate::error::decode;
@@ -20,6 +19,9 @@ use crate::trade::{OrderWire, SideWire};
 const LISTEN_KEY: &str = "/fapi/v1/listenKey";
 /// Listen keys expire after 60 minutes unless they are extended.
 const EXTEND_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const EXTEND_PAUSE: Duration = Duration::from_secs(60);
+/// Together these take less than the remaining 30 minutes.
+const EXTEND_ATTEMPTS: u32 = 20;
 
 impl OrderEvents for Usdm {
     /// Conditional orders appear once they have triggered.
@@ -33,7 +35,7 @@ impl OrderEvents for Usdm {
             tick_interval: Some(EXTEND_INTERVAL),
             ..self.ws_config()
         };
-        Ok(spawn(handler, config).1)
+        self.open(handler, config).await
     }
 }
 
@@ -43,10 +45,44 @@ struct ListenKey {
     listen_key: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Extended {
+    listen_key: Option<String>,
+}
+
 impl Usdm {
-    async fn listen_key(&self, method: Method) -> Result<String, Error> {
-        let key: ListenKey = decode(&self.keyed(method, LISTEN_KEY).await?)?;
+    async fn listen_key(&self) -> Result<String, Error> {
+        let key: ListenKey = decode(&self.keyed(Method::Post, LISTEN_KEY).await?)?;
         Ok(key.listen_key)
+    }
+
+    /// Extends a listen key, trying again after `pause` while it is still valid.
+    async fn extend_listen_key(&self, key: &str, pause: Duration) -> Result<(), Error> {
+        for attempt in 1.. {
+            let result = self.keyed(Method::Put, LISTEN_KEY).await;
+            match result.and_then(|body| decode::<Extended>(&body)) {
+                Ok(Extended {
+                    listen_key: Some(other),
+                }) if other != key => {
+                    let message = "another listen key has replaced this one";
+                    return Err(Error::new(ErrorKind::Unavailable, message));
+                }
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    let gone = matches!(
+                        error.kind,
+                        ErrorKind::NotFound | ErrorKind::Authentication | ErrorKind::Permission
+                    );
+                    if gone || attempt == EXTEND_ATTEMPTS {
+                        return Err(error);
+                    }
+                    tracing::warn!(%error, "could not extend the listen key, trying again");
+                }
+            }
+            sleep(pause).await;
+        }
+        Ok(())
     }
 }
 
@@ -153,7 +189,7 @@ impl WsHandler for UserHandler {
     type Command = Infallible;
 
     async fn target(&mut self) -> Result<WsTarget, Error> {
-        self.key = self.client.listen_key(Method::Post).await?;
+        self.key = self.client.listen_key().await?;
         let query = Query::new()
             .with("listenKey", &self.key)
             .with("events", "ORDER_TRADE_UPDATE");
@@ -201,54 +237,69 @@ impl WsHandler for UserHandler {
     /// Extends the listen key. A failure causes a reconnect with a new one.
     fn on_tick(&mut self) -> BoxFuture<Result<(), Error>> {
         let (client, key) = (self.client.clone(), self.key.clone());
-        Box::pin(async move {
-            if client.listen_key(Method::Put).await? == key {
-                return Ok(());
-            }
-            let message = "another listen key has replaced this one";
-            Err(Error::new(ErrorKind::Unavailable, message))
-        })
+        Box::pin(async move { client.extend_listen_key(&key, EXTEND_PAUSE).await })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use cex_testkit::mock::{MockServer, Reply};
 
     use super::*;
     use crate::{Config, Credentials, Environment};
 
-    async fn extend(status: u16, body: &'static str) -> (MockServer, Result<(), Error>) {
-        let server = MockServer::start(move |_| Reply::new(status, body)).await;
+    /// Extends the key `mine`. The first `failures` responses are errors.
+    async fn extend(
+        failures: usize,
+        status: u16,
+        body: &'static str,
+    ) -> (usize, Result<(), Error>) {
+        let calls = AtomicUsize::new(0);
+        let server = MockServer::start(move |_| {
+            if calls.fetch_add(1, Ordering::Relaxed) < failures {
+                return Reply::new(429, "slow down");
+            }
+            Reply::new(status, body)
+        })
+        .await;
         let mut config = Config::new(Environment::Testnet);
         config.endpoints.rest = server.url();
         config.credentials = Some(Credentials::new("main", "key", "secret"));
-        let mut handler = UserHandler {
-            client: Usdm::new(config).unwrap(),
-            key: "mine".into(),
-        };
-        let result = handler.on_tick().await;
-        (server, result)
+        let client = Usdm::new(config).unwrap();
+        let result = client
+            .extend_listen_key("mine", Duration::from_millis(1))
+            .await;
+        (server.requests_to("PUT", LISTEN_KEY).len(), result)
     }
 
     #[tokio::test]
     async fn extends_the_key() {
-        let (server, result) = extend(200, r#"{"listenKey":"mine"}"#).await;
-        assert_eq!(result, Ok(()));
-        assert_eq!(server.requests_to("PUT", LISTEN_KEY).len(), 1);
+        // Official clients treat the key in the response as optional.
+        for body in [r#"{"listenKey":"mine"}"#, "{}"] {
+            assert_eq!(extend(0, 200, body).await, (1, Ok(())));
+        }
+    }
+
+    #[tokio::test]
+    async fn keeps_trying_while_the_key_is_valid() {
+        assert_eq!(extend(3, 200, "{}").await, (4, Ok(())));
+        let (calls, result) = extend(usize::MAX, 200, "{}").await;
+        assert_eq!(calls, EXTEND_ATTEMPTS as usize);
+        assert_eq!(result.unwrap_err().kind, ErrorKind::RateLimited);
     }
 
     /// These errors must not be final, so that the session reconnects.
     #[tokio::test]
-    async fn reconnects_when_the_key_is_gone() {
+    async fn gives_up_at_once_when_the_key_is_gone() {
         let gone = r#"{"code":-1125,"msg":"This listenKey does not exist."}"#;
-        for (status, body) in [(200, r#"{"listenKey":"other"}"#), (400, gone)] {
-            let (_, result) = extend(status, body).await;
-            let kind = result.unwrap_err().kind;
-            assert!(
-                matches!(kind, ErrorKind::Unavailable | ErrorKind::NotFound),
-                "{kind:?}"
-            );
+        for (status, body, kind) in [
+            (200, r#"{"listenKey":"other"}"#, ErrorKind::Unavailable),
+            (400, gone, ErrorKind::NotFound),
+        ] {
+            let (calls, result) = extend(0, status, body).await;
+            assert_eq!((calls, result.unwrap_err().kind), (1, kind));
         }
     }
 }

@@ -261,7 +261,10 @@ impl Usdm {
     }
 
     async fn find(&self, query: Query) -> Result<Order, Error> {
-        let body = self.signed(Method::Get, ORDER, query, 1).await?;
+        // This is how unknown outcomes are resolved, so it may use the reserve.
+        let body = self
+            .signed_with(Priority::Order, Method::Get, ORDER, query, 1)
+            .await?;
         Ok(self.order_from(decode(&body)?))
     }
 
@@ -466,11 +469,13 @@ impl OrderQuery for Usdm {
     async fn fills(&self, id: &InstrumentId, since: Timestamp) -> Result<Vec<Fill>, Error> {
         let symbol = self.symbol(id)?;
         let base = Query::new().with("symbol", symbol);
-        self.ensure_clock().await?;
+        self.sync_time_once().await?;
         let now = self.now().0;
         let mut start = since.0.max(now - 180 * DAY_MS);
         let mut fills: Vec<Fill> = Vec::new();
-        let mut last_id = i64::MIN;
+        // Fills of the millisecond that the next page starts with. Both sides
+        // of a self-trade can share an identifier.
+        let mut seen: Vec<(i64, i64, Side)> = Vec::new();
         while start <= now {
             // One request covers at most seven days.
             let end = start + 7 * DAY_MS - 1;
@@ -486,11 +491,15 @@ impl OrderQuery for Usdm {
                 Some(last) if page.len() == PAGE => last.time,
                 _ => end + 1,
             };
+            let mut overlap = Vec::new();
             for fill in page.into_iter() {
-                if fill.id <= last_id {
+                let key = (fill.id, fill.order_id, Side::from(fill.side));
+                if seen.contains(&key) {
                     continue;
                 }
-                last_id = fill.id;
+                if fill.time == next {
+                    overlap.push(key);
+                }
                 fills.push(Fill {
                     order: self.reference(symbol.into(), fill.order_id),
                     id: Some(fill.id.to_string()),
@@ -501,6 +510,7 @@ impl OrderQuery for Usdm {
                     time: Timestamp(fill.time),
                 });
             }
+            seen = overlap;
             start = next;
         }
         Ok(fills)

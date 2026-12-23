@@ -10,7 +10,8 @@ use cex_core::{
     Error, ErrorKind, EventStream, GapReason, InstrumentId, MarketChannel, MarketEvent,
     MarketStream, OrderBook, Price, Qty, Side, Timestamp, Trade,
 };
-use cex_runtime::ws::{Outbox, Subscribed, WsConfig, WsHandler, WsMessage, WsTarget, spawn};
+use cex_runtime::ws::{Outbox, Subscribed, WsConfig, WsHandler, WsMessage, WsTarget};
+use cex_runtime::{Charge, ws};
 use futures_util::StreamExt;
 use futures_util::stream::{poll_fn, select};
 use serde::Deserialize;
@@ -37,7 +38,7 @@ impl MarketStream for Usdm {
     ///
     /// # Errors
     ///
-    /// Refuses unlisted instruments and more than 200 at once.
+    /// Refuses more than 200 instruments and those that do not trade now.
     async fn market_events(
         &self,
         ids: &[InstrumentId],
@@ -49,7 +50,7 @@ impl MarketStream for Usdm {
             let symbol = self.symbol(id)?;
             if !symbols.contains(&symbol) {
                 // Binance accepts unknown names and then stays silent.
-                self.settlement_asset(symbol).await?;
+                self.require_trading(symbol).await?;
                 symbols.push(symbol);
             }
         }
@@ -68,31 +69,43 @@ impl MarketStream for Usdm {
             }
         }
         match (books, trades) {
-            (true, true) => Ok(merge(self.books(&symbols), self.trades(&symbols))),
-            (true, false) => Ok(self.books(&symbols)),
-            _ => Ok(self.trades(&symbols)),
+            (true, true) => {
+                let both = tokio::try_join!(self.books(&symbols), self.trades(&symbols));
+                both.map(|(books, trades)| merge(books, trades))
+            }
+            (true, false) => self.books(&symbols).await,
+            _ => self.trades(&symbols).await,
         }
     }
 }
 
 impl Usdm {
-    fn books(&self, symbols: &[&str]) -> EventStream<MarketEvent> {
+    async fn books(&self, symbols: &[&str]) -> Result<EventStream<MarketEvent>, Error> {
         let base = &self.inner.config.endpoints.public_ws;
         let handler = BookHandler {
             url: stream_url(base, symbols, "depth@100ms"),
             books: self.per_symbol(symbols),
             client: self.clone(),
         };
-        spawn(handler, self.ws_config()).1
+        self.open(handler, self.ws_config()).await
     }
 
-    fn trades(&self, symbols: &[&str]) -> EventStream<MarketEvent> {
+    async fn trades(&self, symbols: &[&str]) -> Result<EventStream<MarketEvent>, Error> {
         let base = &self.inner.config.endpoints.market_ws;
         let handler = TradeHandler {
             url: stream_url(base, symbols, "aggTrade"),
             instruments: self.per_symbol(symbols),
         };
-        spawn(handler, self.ws_config()).1
+        self.open(handler, self.ws_config()).await
+    }
+
+    pub(crate) async fn open<H: WsHandler>(
+        &self,
+        handler: H,
+        config: WsConfig,
+    ) -> Result<EventStream<H::Event>, Error> {
+        let limit = self.inner.config.timeout;
+        Ok(ws::open(handler, config, limit).await?.1)
     }
 
     fn per_symbol<T: From<InstrumentId>>(&self, symbols: &[&str]) -> HashMap<Arc<str>, T> {
@@ -114,17 +127,53 @@ impl Usdm {
 }
 
 /// Combines two streams. An error of either one ends the result.
+///
+/// The result counts as connected only while both streams are.
 fn merge(a: EventStream<MarketEvent>, b: EventStream<MarketEvent>) -> EventStream<MarketEvent> {
-    let mut both = Some(select(a, b));
+    let mut both = Some(select(a.map(|item| (0, item)), b.map(|item| (1, item))));
+    let mut down = [false; 2];
+    let mut repeat = false;
+    let disconnected = || gap(GapReason::Disconnected, None);
     Box::pin(poll_fn(move |context| {
-        let Some(streams) = &mut both else {
-            return Poll::Ready(None);
-        };
-        let item = ready!(streams.poll_next_unpin(context));
-        if !matches!(item, Some(Ok(_))) {
-            both = None;
+        loop {
+            if std::mem::take(&mut repeat) {
+                return Poll::Ready(Some(Ok(disconnected())));
+            }
+            let Some(streams) = &mut both else {
+                return Poll::Ready(None);
+            };
+            let (side, event) = match ready!(streams.poll_next_unpin(context)) {
+                Some((side, Ok(event))) => (side, event),
+                other => {
+                    both = None;
+                    return Poll::Ready(other.map(|(_, item)| item));
+                }
+            };
+            if let MarketEvent::Gap { reason, .. } = &event {
+                let were_down = down.contains(&true);
+                match reason {
+                    GapReason::Disconnected => {
+                        down[side] = true;
+                        if were_down {
+                            continue;
+                        }
+                    }
+                    GapReason::Reconnected => {
+                        down[side] = false;
+                        if down.contains(&true) {
+                            continue;
+                        }
+                    }
+                    // This side is connected, unless it says otherwise next.
+                    GapReason::Lagged => {
+                        down[side] = false;
+                        repeat = down.contains(&true);
+                    }
+                    _ => {}
+                }
+            }
+            return Poll::Ready(Some(Ok(event)));
         }
-        Poll::Ready(item)
     }))
 }
 
@@ -306,6 +355,8 @@ struct BookState {
     waiting: VecDeque<Update>,
     /// Snapshots requested since the book was last live.
     attempts: u32,
+    /// Whether the consumer relies on a book that no gap has invalidated.
+    shown: bool,
 }
 
 impl From<InstrumentId> for BookState {
@@ -317,6 +368,7 @@ impl From<InstrumentId> for BookState {
             time: None,
             waiting: VecDeque::new(),
             attempts: 0,
+            shown: false,
         }
     }
 }
@@ -391,9 +443,11 @@ impl BookState {
         self.phase = Phase::Loading;
         self.waiting.clear();
         self.attempts = 0;
+        self.shown = false;
     }
 
-    fn event(&self) -> MarketEvent {
+    fn event(&mut self) -> MarketEvent {
+        self.shown = true;
         let (bids, asks) = self.book.top(LEVELS);
         MarketEvent::Book(OrderBook {
             instrument: self.instrument.clone(),
@@ -435,7 +489,9 @@ fn request(
     let client = client.clone();
     out.run(async move {
         sleep(delay.max(at_least)).await;
-        let result = client.depth(&symbol, 1000, 20).await;
+        let snapshots = client.inner.limits.snapshots.clone();
+        let charges = [client.weight(20), Charge::new(snapshots, 20)];
+        let result = client.depth(&symbol, 1000, &charges).await;
         Loaded { symbol, result }
     });
 }
@@ -452,10 +508,11 @@ impl BookHandler {
         match step {
             Step::Nothing => return,
             Step::Changed => return out.emit(state.event()),
-            Step::Outdated => {}
-            Step::Skipped => {
-                let instrument = Some(state.instrument.clone());
-                out.emit(gap(GapReason::Sequence, instrument));
+            Step::Outdated | Step::Skipped => {
+                if std::mem::take(&mut state.shown) {
+                    let instrument = Some(state.instrument.clone());
+                    out.emit(gap(GapReason::Sequence, instrument));
+                }
             }
         }
         request(&self.client, symbol, state, Duration::ZERO, out);
@@ -513,7 +570,7 @@ impl WsHandler for BookHandler {
             GapReason::Disconnected => self.books.values_mut().for_each(BookState::restart),
             // The last book of a quiet instrument may have been discarded.
             GapReason::Lagged => {
-                for state in self.books.values() {
+                for state in self.books.values_mut() {
                     if !matches!(state.phase, Phase::Loading) {
                         out.emit(state.event());
                     }

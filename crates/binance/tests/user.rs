@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use cex_binance::{Config, Environment, Usdm};
 use cex_core::{
-    ErrorKind, EventStream, GapReason, OrderEvent, OrderEvents, OrderKind, OrderStatus,
+    ErrorKind, EventStream, GapReason, MarketData, OrderEvent, OrderEvents, OrderKind, OrderStatus,
     PositionEffect, Side, TimeInForce, Timestamp,
 };
 use cex_testkit::mock::{MockServer, Reply};
-use common::{btc, client, fixed};
+use common::{btc, client, client_within, fixed};
 use futures_util::StreamExt;
 use tokio::time::timeout;
 
@@ -134,16 +134,14 @@ async fn an_expired_key_is_replaced() {
 }
 
 #[tokio::test]
-async fn a_refused_key_ends_the_stream() {
+async fn a_refused_key_is_an_error() {
     let server = fixed(
         401,
         r#"{"code":-2015,"msg":"Invalid API-key, IP, or permissions."}"#,
     )
     .await;
-    let mut events = client(&server).order_events().await.unwrap();
-    let error = events.next().await.unwrap().unwrap_err();
+    let error = client(&server).order_events().await.err().unwrap();
     assert_eq!(error.kind, ErrorKind::Authentication);
-    assert!(events.next().await.is_none());
 }
 
 #[tokio::test]
@@ -151,4 +149,40 @@ async fn needs_credentials() {
     let client = Usdm::new(Config::new(Environment::Testnet)).unwrap();
     let error = client.order_events().await.err().unwrap();
     assert_eq!(error.kind, ErrorKind::Authentication);
+}
+
+/// Whoever orders next must not miss the fill.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returns_only_once_events_can_arrive() {
+    let server = MockServer::start(|_| {
+        std::thread::sleep(Duration::from_millis(200));
+        Reply::new(200, r#"{"listenKey":"key1"}"#)
+    })
+    .await;
+    let _events = client(&server).order_events().await.unwrap();
+    let paths: Vec<_> = server.requests().into_iter().map(|r| r.path).collect();
+    assert_eq!(paths, ["/fapi/v1/listenKey", "/private/ws"]);
+}
+
+#[tokio::test]
+async fn gives_up_when_no_connection_succeeds() {
+    let server = fixed(503, "down").await;
+    let client = client_within(&server.url(), Duration::from_millis(300));
+    let error = client.order_events().await.err().unwrap();
+    assert_eq!(error.kind, ErrorKind::Timeout);
+}
+
+/// Heavy use of queries must not cost the order events.
+#[tokio::test]
+async fn connects_when_queries_have_used_up_their_share() {
+    let server = MockServer::start(|request| match request.path.as_str() {
+        "/fapi/v1/listenKey" => Reply::new(200, r#"{"listenKey":"key1"}"#),
+        _ => Reply::new(200, r#"{"price":"1"}"#).header("x-mbx-used-weight-1m", "2200"),
+    })
+    .await;
+    let client = client_within(&server.url(), Duration::from_secs(1));
+    client.ticker(&btc()).await.unwrap();
+    let refused = client.ticker(&btc()).await.unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::RateLimited);
+    let _events = client.order_events().await.unwrap();
 }

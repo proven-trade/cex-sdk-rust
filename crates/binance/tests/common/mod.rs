@@ -1,6 +1,8 @@
 //! Client setup shared by the tests.
 #![allow(dead_code, reason = "not every test file uses everything")]
 
+use std::time::Duration;
+
 use cex_binance::{Config, Credentials, Endpoints, Environment, Usdm};
 use cex_core::{InstrumentId, PerpInstrument, Timestamp};
 use cex_testkit::mock::{MockServer, Reply};
@@ -13,6 +15,11 @@ pub fn client(server: &MockServer) -> Usdm {
 }
 
 pub fn client_at(url: &str) -> Usdm {
+    client_within(url, Duration::from_secs(10))
+}
+
+/// Creates a client with a time limit per call.
+pub fn client_within(url: &str, timeout: Duration) -> Usdm {
     let ws = url.replacen("http", "ws", 1);
     let mut config = Config::new(Environment::Testnet);
     config.endpoints = Endpoints {
@@ -22,6 +29,7 @@ pub fn client_at(url: &str) -> Usdm {
         private_ws: format!("{ws}/private/ws"),
     };
     config.credentials = Some(Credentials::new("main", "test-key", "test-secret"));
+    config.timeout = timeout;
     Usdm::new(config).unwrap()
 }
 

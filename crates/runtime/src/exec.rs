@@ -42,13 +42,12 @@ impl Executor {
     pub async fn query(
         &self,
         charges: &[Charge],
+        priority: Priority,
         timeout: Duration,
         build: impl Fn() -> Result<Request, Error>,
     ) -> Result<Response, Error> {
         let deadline = deadline_after(timeout);
-        let first = self
-            .attempt(charges, Priority::Query, deadline, &build)
-            .await;
+        let first = self.attempt(charges, priority, deadline, &build).await;
         let transient = match &first {
             Ok(response) => response.status >= 500,
             Err(Attempt::Refused(_)) => false,
@@ -59,10 +58,7 @@ impl Executor {
             return first.map_err(Attempt::into_error);
         }
         tokio::time::sleep(pause).await;
-        match self
-            .attempt(charges, Priority::Query, deadline, &build)
-            .await
-        {
+        match self.attempt(charges, priority, deadline, &build).await {
             // The first result says more than "no time left for a retry".
             Err(Attempt::Refused(_)) => first,
             second => second,
@@ -117,10 +113,13 @@ impl Executor {
         let result = self
             .http
             .send_observed(request, remaining, |head| {
-                if let Some(pause) = requested_pause(head) {
-                    for charge in charges {
-                        self.limiter.block(charge.key(), pause);
-                    }
+                let Some(pause) = requested_pause(head) else {
+                    return;
+                };
+                // A ban concerns every limit, anything else what was used.
+                let banned = head.status == 418;
+                for charge in charges.iter().filter(|c| banned || c.units() > 0) {
+                    self.limiter.block(charge.key(), pause);
                 }
             })
             .await;

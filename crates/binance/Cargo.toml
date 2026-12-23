@@ -24,7 +24,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 cex-testkit.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "test-util"] }
 
 [[example]]
 name = "testnet_order"

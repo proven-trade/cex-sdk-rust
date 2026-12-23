@@ -14,8 +14,8 @@ mod trade;
 mod user;
 
 pub use algo::{
-    AlgoAmount, AlgoKind, AlgoOrder, AlgoOutcome, AlgoRef, AlgoRequest, AlgoStatus, MarkPrice,
-    Native, WorkingPrice,
+    AlgoAmount, AlgoId, AlgoKind, AlgoOrder, AlgoOutcome, AlgoRef, AlgoRequest, AlgoStatus,
+    MarkPrice, Native, WorkingPrice,
 };
 pub use client::{Config, Credentials, Endpoints, Environment, Usdm};
 pub use trade::{PositionSide, UsdmOptions};

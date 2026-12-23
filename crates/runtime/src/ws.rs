@@ -20,8 +20,8 @@ use futures_util::stream::{self, FuturesUnordered};
 use futures_util::{SinkExt, StreamExt};
 use rustls_platform_verifier::BuilderVerifierExt;
 use tokio::net::{TcpSocket, TcpStream, lookup_host};
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{
     Instant, Interval, MissedTickBehavior, interval_at, sleep, sleep_until, timeout,
 };
@@ -239,6 +239,45 @@ pub fn spawn<H: WsHandler>(
     handler: H,
     config: WsConfig,
 ) -> (WsHandle<H::Command>, EventStream<H::Event>) {
+    start(handler, config, None)
+}
+
+/// Like [`spawn`], but returns only once the subscriptions are active.
+///
+/// # Errors
+///
+/// Fails when an error is final, or when there is no connection after `limit`.
+///
+/// # Panics
+///
+/// Panics outside a Tokio runtime.
+pub async fn open<H: WsHandler>(
+    handler: H,
+    config: WsConfig,
+    limit: Duration,
+) -> Result<(WsHandle<H::Command>, EventStream<H::Event>), Error> {
+    let (ready, opened) = oneshot::channel();
+    let (handle, mut events) = start(handler, config, Some(ready));
+    match timeout(limit, opened).await {
+        Ok(Ok(())) => return Ok((handle, events)),
+        Ok(Err(_)) => {}
+        Err(_) => {
+            let message = "the stream could not connect in time";
+            return Err(Error::new(ErrorKind::Timeout, message));
+        }
+    }
+    // The session has ended, and its error is the last item.
+    while let Some(event) = events.next().await {
+        event?;
+    }
+    Err(disconnected())
+}
+
+fn start<H: WsHandler>(
+    handler: H,
+    config: WsConfig,
+    ready: Option<oneshot::Sender<()>>,
+) -> (WsHandle<H::Command>, EventStream<H::Event>) {
     let (events, mut receiver) = mpsc::channel(config.buffer.max(4));
     let (commands, command_receiver) = mpsc::unbounded_channel();
     let session = Session {
@@ -253,6 +292,7 @@ pub fn spawn<H: WsHandler>(
             tasks: FuturesUnordered::new(),
         },
         link: Link::New,
+        ready,
     };
     tokio::spawn(async move {
         tokio::select! {
@@ -283,6 +323,8 @@ struct Session<H: WsHandler> {
     commands: mpsc::UnboundedReceiver<H::Command>,
     out: Outbox<H::Event, H::Command>,
     link: Link,
+    /// Tells [`open`] that the subscriptions are active.
+    ready: Option<oneshot::Sender<()>>,
 }
 
 impl<H: WsHandler> Session<H> {
@@ -420,6 +462,10 @@ impl<H: WsHandler> Session<H> {
         if self.out.subscribed && self.link != Link::Up {
             let interrupted = self.link == Link::Down;
             self.link = Link::Up;
+            if let Some(ready) = self.ready.take() {
+                // Nobody waits if the caller has given up.
+                let _ = ready.send(());
+            }
             if interrupted {
                 self.handler.on_gap(GapReason::Reconnected, &mut self.out);
             }

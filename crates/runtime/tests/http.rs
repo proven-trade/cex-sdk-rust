@@ -208,13 +208,19 @@ async fn queries_retry_once() {
     for first in [UNAVAILABLE, Reply::Drop] {
         let server = Server::start(vec![first, OK]).await;
         let build = || Ok(Request::get(server.url()));
-        let response = executor.query(&charge(), 3 * SECOND, build).await.unwrap();
+        let response = executor
+            .query(&charge(), Priority::Query, 3 * SECOND, build)
+            .await
+            .unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(server.requests(), 2);
     }
     let server = Server::start(vec![UNAVAILABLE]).await;
     let build = || Ok(Request::get(server.url()));
-    let response = executor.query(&charge(), 3 * SECOND, build).await.unwrap();
+    let response = executor
+        .query(&charge(), Priority::Query, 3 * SECOND, build)
+        .await
+        .unwrap();
     assert_eq!(response.status, 503);
     assert_eq!(server.requests(), 2);
 }
@@ -320,7 +326,7 @@ async fn an_unlimited_timeout_is_accepted() {
     let build = || Ok(Request::get(server.url()));
     let (executor, _) = executor();
     let response = executor
-        .query(&charge(), Duration::MAX, build)
+        .query(&charge(), Priority::Query, Duration::MAX, build)
         .await
         .unwrap();
     assert_eq!(response.status, 200);

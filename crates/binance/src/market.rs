@@ -7,6 +7,7 @@ use cex_core::{
     MarketData, Money, OrderBook, PerpInstrument, Price, Qty, SessionState, Side, Ticker,
     Timestamp, Trade, TradingSessions,
 };
+use cex_runtime::Charge;
 use serde::Deserialize;
 
 use crate::client::{Query, Usdm};
@@ -101,6 +102,13 @@ struct CandleWire(
     serde::de::IgnoredAny,
 );
 
+/// What is remembered about a perpetual.
+#[derive(Clone)]
+pub(crate) struct Listing {
+    settle: String,
+    trading: bool,
+}
+
 impl Symbol {
     fn is_perpetual(&self) -> bool {
         matches!(
@@ -129,15 +137,19 @@ impl Usdm {
         }
         let mut symbols = info.symbols;
         symbols.retain(Symbol::is_perpetual);
-        let settlement = symbols
+        let listing = |symbol: &Symbol| Listing {
+            settle: symbol.margin_asset.clone(),
+            trading: symbol.is_trading(),
+        };
+        let listings = symbols
             .iter()
-            .map(|symbol| (symbol.symbol.clone(), symbol.margin_asset.clone()))
+            .map(|symbol| (symbol.symbol.clone(), listing(symbol)))
             .collect();
         *self
             .inner
-            .settlement
+            .listings
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = settlement;
+            .unwrap_or_else(PoisonError::into_inner) = listings;
         Ok(symbols)
     }
 
@@ -146,24 +158,40 @@ impl Usdm {
         &self,
         symbol: &str,
         limit: u32,
-        weight: u32,
+        charges: &[Charge],
     ) -> Result<Depth, Error> {
         let query = Query::new().with("symbol", symbol).with("limit", limit);
-        decode(&self.get("/fapi/v1/depth", query, weight).await?)
+        decode(&self.get_charged("/fapi/v1/depth", query, charges).await?)
     }
 
     /// Returns the asset that margin for a symbol is paid in.
     pub(crate) async fn settlement_asset(&self, symbol: &str) -> Result<String, Error> {
-        let known = || {
-            let settlement = self.inner.settlement.read();
-            let settlement = settlement.unwrap_or_else(PoisonError::into_inner);
-            settlement.get(symbol).cloned()
+        let listing = match self.listing(symbol) {
+            Some(listing) => listing,
+            None => self.refreshed_listing(symbol).await?,
         };
-        if let Some(asset) = known() {
-            return Ok(asset);
+        Ok(listing.settle)
+    }
+
+    /// Fails unless a symbol is listed and trades.
+    pub(crate) async fn require_trading(&self, symbol: &str) -> Result<(), Error> {
+        let known = self.listing(symbol).is_some_and(|listing| listing.trading);
+        if known || self.refreshed_listing(symbol).await?.trading {
+            return Ok(());
         }
+        let message = format!("{symbol} does not trade at the moment");
+        Err(Error::new(ErrorKind::Unavailable, message))
+    }
+
+    async fn refreshed_listing(&self, symbol: &str) -> Result<Listing, Error> {
         self.exchange_info().await?;
-        known().ok_or_else(|| not_listed(symbol))
+        self.listing(symbol).ok_or_else(|| not_listed(symbol))
+    }
+
+    fn listing(&self, symbol: &str) -> Option<Listing> {
+        let listings = self.inner.listings.read();
+        let listings = listings.unwrap_or_else(PoisonError::into_inner);
+        listings.get(symbol).cloned()
     }
 
     /// Returns `None` when the venue published no usable order rules.
@@ -260,7 +288,8 @@ impl MarketData for Usdm {
             101..=500 => (500, 10),
             _ => (1000, 20),
         };
-        let book = self.depth(self.symbol(id)?, limit, weight).await?;
+        let charges = [self.weight(weight)];
+        let book = self.depth(self.symbol(id)?, limit, &charges).await?;
         let top = |levels: Vec<LevelWire>| levels.into_iter().take(depth).map(Level::from);
         Ok(OrderBook {
             instrument: id.clone(),

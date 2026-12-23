@@ -73,7 +73,8 @@ pub enum MarketChannel {
 
 /// Streams public market data.
 pub trait MarketStream: Venue {
-    /// Subscribes to every channel for every instrument given.
+    /// Subscribes to every channel for every instrument given. Returns once the
+    /// subscriptions are active.
     fn market_events(
         &self,
         ids: &[InstrumentId],
@@ -184,7 +185,8 @@ pub trait OrderQuery: Venue {
 
 /// Streams events about the caller's orders.
 pub trait OrderEvents: Venue {
-    /// Subscribes to order updates and fills.
+    /// Subscribes to order updates and fills. Returns once the subscription is
+    /// active, so the events of any order placed afterwards arrive.
     fn order_events(&self) -> impl Future<Output = Result<EventStream<OrderEvent>, Error>> + Send;
 }
 

@@ -1,13 +1,13 @@
 //! Requests that need an API key.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use cex_core::{Error, ErrorKind, OrderTicket, Rejection, SubmitOutcome, Timestamp};
 use cex_runtime::{Bytes, Charge, Priority, Request, SendFailure};
 use secrecy::ExposeSecret;
 use serde::Deserialize;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 
 use crate::client::{Credentials, Query, Usdm};
 use crate::error::{self, decode};
@@ -16,22 +16,33 @@ use crate::sign::sign;
 const RECV_WINDOW_MS: u32 = 5_000;
 /// How often the clock is synchronized while requests are being signed.
 const SYNC_INTERVAL: Duration = Duration::from_secs(600);
+/// How long to try to correct an offset before using it anyway.
+const CORRECTION_LIMIT: Duration = Duration::from_secs(1);
+/// Responses slower than this are too inaccurate to replace a good offset.
+const MAX_ROUND_TRIP: Duration = Duration::from_secs(1);
 
-/// When the clock was last synchronized.
+/// State of clock synchronization.
 #[derive(Default)]
 pub(crate) struct SyncState {
-    /// Held while the first synchronization runs.
+    /// Held while requests wait for a synchronization.
     running: tokio::sync::Mutex<()>,
-    at: Mutex<Option<Instant>>,
+    status: Mutex<SyncStatus>,
+}
+
+#[derive(Default)]
+struct SyncStatus {
+    /// Last success, or the start of a background synchronization.
+    at: Option<Instant>,
+    /// Whether the venue has refused the current offset.
+    wrong: bool,
+    /// Finished attempts, and how the last one failed.
+    attempts: u64,
+    failure: Option<Error>,
 }
 
 impl SyncState {
-    fn get(&self) -> Option<Instant> {
-        *self.at.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn set(&self, at: Option<Instant>) {
-        *self.at.lock().unwrap_or_else(PoisonError::into_inner) = at;
+    fn status(&self) -> MutexGuard<'_, SyncStatus> {
+        self.status.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -75,6 +86,13 @@ pub(crate) fn outcome<T>(result: Result<T, Failure>, ticket: OrderTicket) -> Sub
     }
 }
 
+/// Longest accepted time limit.
+const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn remaining(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
 impl Usdm {
     /// Synchronizes the clock used for signatures.
     ///
@@ -85,6 +103,24 @@ impl Usdm {
     ///
     /// Fails when the server time cannot be fetched.
     pub async fn sync_time(&self) -> Result<(), Error> {
+        self.sync_within(self.inner.config.timeout).await
+    }
+
+    async fn sync_within(&self, limit: Duration) -> Result<(), Error> {
+        let result = self.fetch_time(limit).await;
+        let mut status = self.inner.sync.status();
+        status.attempts += 1;
+        status.failure = result.as_ref().err().cloned();
+        // After a failure the old offset is as good as it gets. If it is
+        // still wrong, the next response says so.
+        status.wrong = false;
+        if result.is_ok() {
+            status.at = Some(Instant::now());
+        }
+        result
+    }
+
+    async fn fetch_time(&self, limit: Duration) -> Result<(), Error> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct ServerTime {
@@ -97,39 +133,86 @@ impl Usdm {
             *sent.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
             Ok(Request::get(url.clone()))
         };
-        let timeout = self.inner.config.timeout;
         let charges = [self.weight(1)];
-        let response = self.inner.executor.query(&charges, timeout, build).await?;
+        // Cancellations wait for this, so it goes first.
+        let executor = &self.inner.executor;
+        let response = executor
+            .query(&charges, Priority::Cancel, limit, build)
+            .await?;
         let time: ServerTime = decode(&self.accept(response)?)?;
         let sent = *sent.lock().unwrap_or_else(PoisonError::into_inner);
-        self.inner.clock.sync(Timestamp(time.server_time), sent);
-        self.inner.sync.set(Some(Instant::now()));
+        let status = self.inner.sync.status();
+        let usable = status.at.is_some() && !status.wrong;
+        if !usable || sent.elapsed() <= MAX_ROUND_TRIP {
+            self.inner.clock.sync(Timestamp(time.server_time), sent);
+        }
         Ok(())
     }
 
     /// Makes sure that the clock follows the venue.
-    pub(crate) async fn ensure_clock(&self) -> Result<(), Error> {
+    pub(crate) async fn ensure_clock(&self, deadline: Instant) -> Result<(), Error> {
         let sync = &self.inner.sync;
-        match sync.get() {
-            None => {
-                let _running = sync.running.lock().await;
-                if sync.get().is_none() {
-                    self.sync_time().await?;
+        let (seen, usable) = {
+            let mut status = sync.status();
+            match status.at {
+                Some(at) if !status.wrong => {
+                    if at.elapsed() > SYNC_INTERVAL {
+                        // The old offset is still good enough, so do not wait.
+                        status.at = Some(Instant::now());
+                        self.sync_in_background();
+                    }
+                    return Ok(());
+                }
+                at => (status.attempts, at.is_some()),
+            }
+        };
+        let limit = remaining(deadline);
+        let limit = if usable {
+            limit.min(CORRECTION_LIMIT)
+        } else {
+            limit
+        };
+        let attempt = async {
+            let _running = sync.running.lock().await;
+            {
+                let status = sync.status();
+                if status.attempts != seen {
+                    // Somebody else has just tried.
+                    return status.failure.clone().map_or(Ok(()), Err);
                 }
             }
-            Some(at) if at.elapsed() > SYNC_INTERVAL => {
-                // The old offset is still good enough, so do not wait.
-                sync.set(Some(Instant::now()));
-                let client = self.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = client.sync_time().await {
-                        tracing::warn!(%error, "could not synchronize the clock");
-                    }
-                });
+            self.sync_within(limit).await
+        };
+        let result = timeout(limit, attempt).await.unwrap_or_else(|_| {
+            let message = "the venue time could not be fetched in time";
+            Err(Error::new(ErrorKind::Timeout, message))
+        });
+        match result {
+            Err(error) if usable => {
+                tracing::warn!(%error, "could not correct the clock");
+                Ok(())
             }
-            Some(_) => {}
+            result => result,
         }
-        Ok(())
+    }
+
+    /// Synchronizes the clock unless that has happened before.
+    pub(crate) async fn sync_time_once(&self) -> Result<(), Error> {
+        self.ensure_clock(self.deadline()).await
+    }
+
+    fn sync_in_background(&self) {
+        let client = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = client.sync_time().await {
+                tracing::warn!(%error, "could not synchronize the clock");
+            }
+        });
+    }
+
+    fn deadline(&self) -> Instant {
+        // Limits beyond a day are pointless and could overflow.
+        Instant::now() + self.inner.config.timeout.min(MAX_TIMEOUT)
     }
 
     pub(crate) fn credentials(&self) -> Result<&Credentials, Error> {
@@ -162,14 +245,30 @@ impl Usdm {
         query: Query,
         weight: u32,
     ) -> Result<Bytes, Error> {
+        self.signed_with(Priority::Query, method, path, query, weight)
+            .await
+    }
+
+    /// Like [`Usdm::signed`], with a choice of priority.
+    pub(crate) async fn signed_with(
+        &self,
+        priority: Priority,
+        method: Method,
+        path: &str,
+        query: Query,
+        weight: u32,
+    ) -> Result<Bytes, Error> {
+        let deadline = self.deadline();
         self.credentials()?;
         let mut first = true;
         loop {
-            self.ensure_clock().await?;
+            self.ensure_clock(deadline).await?;
             let build = || self.signed_request(method, path, &query);
             let charges = [self.weight(weight)];
-            let timeout = self.inner.config.timeout;
-            let response = self.inner.executor.query(&charges, timeout, build).await?;
+            let executor = &self.inner.executor;
+            let response = executor
+                .query(&charges, priority, remaining(deadline), build)
+                .await?;
             match self.accept(response) {
                 Err(error) if self.noticed_wrong_time(&error) && first => first = false,
                 result => return result,
@@ -185,7 +284,11 @@ impl Usdm {
         let build = || Ok(method.request(url.clone()).header("x-mbx-apikey", key));
         let charges = [self.weight(1)];
         let timeout = self.inner.config.timeout;
-        let response = self.inner.executor.query(&charges, timeout, build).await?;
+        // Losing the order events is worse than delaying a query.
+        let executor = &self.inner.executor;
+        let response = executor
+            .query(&charges, Priority::Order, timeout, build)
+            .await?;
         self.accept(response)
     }
 
@@ -199,13 +302,15 @@ impl Usdm {
         priority: Priority,
     ) -> Result<Bytes, Failure> {
         self.credentials().map_err(Failure::NotSent)?;
-        self.ensure_clock().await.map_err(Failure::NotSent)?;
+        let deadline = self.deadline();
+        self.ensure_clock(deadline)
+            .await
+            .map_err(Failure::NotSent)?;
         let build = || self.signed_request(method, path, &query);
-        let timeout = self.inner.config.timeout;
         let response = self
             .inner
             .executor
-            .mutate(charges, priority, timeout, build)
+            .mutate(charges, priority, remaining(deadline), build)
             .await
             .map_err(|failure| match failure {
                 SendFailure::NotSent(error) => Failure::NotSent(error),
@@ -218,14 +323,21 @@ impl Usdm {
         let failure = error::refusal(&response);
         if let Failure::Rejected(error) = &failure {
             self.noticed_wrong_time(error);
+            // Orders have no weight, so only the code tells what was exceeded.
+            if let (Some("-1003"), Some(pause)) = (error.venue_code.as_deref(), error.retry_after) {
+                let limiter = self.inner.executor.limiter();
+                limiter.block(&self.inner.limits.weight, pause);
+            }
         }
         Err(failure)
     }
 
-    /// Charges of one order against the account's order limits.
-    pub(crate) fn order_charges(&self) -> [Charge; 2] {
+    /// Charges of one order. It has no weight, but must not be sent while the
+    /// address is banned.
+    pub(crate) fn order_charges(&self) -> [Charge; 3] {
         let limits = &self.inner.limits;
         [
+            self.weight(0),
             Charge::new(limits.orders_10s.clone(), 1),
             Charge::new(limits.orders_1m.clone(), 1),
         ]
@@ -235,7 +347,7 @@ impl Usdm {
     fn noticed_wrong_time(&self, error: &Error) -> bool {
         let wrong = error.venue_code.as_deref() == Some("-1021");
         if wrong {
-            self.inner.sync.set(None);
+            self.inner.sync.status().wrong = true;
         }
         wrong
     }

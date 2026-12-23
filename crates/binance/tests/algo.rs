@@ -3,7 +3,8 @@
 mod common;
 
 use cex_binance::{
-    AlgoAmount, AlgoKind, AlgoOutcome, AlgoRef, AlgoRequest, AlgoStatus, PositionSide, WorkingPrice,
+    AlgoAmount, AlgoId, AlgoKind, AlgoOutcome, AlgoRef, AlgoRequest, AlgoStatus, Environment,
+    PositionSide, WorkingPrice,
 };
 use cex_core::{ClientOrderId, ErrorKind, OrderKind, PositionEffect, Side, Timestamp};
 use cex_testkit::mock::{MockServer, Reply};
@@ -13,6 +14,13 @@ const PATH: &str = "/fapi/v1/algoOrder";
 const PLACED: &str = r#"{"algoId":2146760,"clientAlgoId":"sl-1","algoType":"CONDITIONAL",
     "orderType":"STOP_MARKET","symbol":"BTCUSDT","side":"SELL","algoStatus":"NEW",
     "triggerPrice":"40000.0"}"#;
+
+fn by_id(id: i64) -> AlgoRef {
+    AlgoRef {
+        venue: Environment::Testnet.venue_id(),
+        id: AlgoId::Id(id),
+    }
+}
 
 fn stop() -> AlgoRequest {
     let mut request = AlgoRequest::new(
@@ -111,17 +119,20 @@ async fn lost_responses_can_be_checked() {
     let AlgoOutcome::Unknown(reference) = native.place_algo(&instrument(), request).await else {
         panic!("a lost response must be unknown");
     };
-    let AlgoRef::ClientId(id) = &reference else {
+    let AlgoId::ClientId(id) = &reference.id else {
         panic!("only the client identifier is known");
     };
     assert_eq!(native.algo_order(&reference).await.unwrap().id, 2146760);
     let asked = server.requests_to("GET", PATH).pop().unwrap();
     assert_eq!(asked.param("clientAlgoId"), Some(id.as_str()));
 
-    let outcome = native.cancel_algo(&AlgoRef::Id(2146760)).await;
+    let outcome = native.cancel_algo(&by_id(2146760)).await;
     assert!(matches!(
         outcome,
-        AlgoOutcome::Unknown(AlgoRef::Id(2146760))
+        AlgoOutcome::Unknown(AlgoRef {
+            id: AlgoId::Id(2146760),
+            ..
+        })
     ));
     let sent = server.requests_to("DELETE", PATH);
     assert_eq!(sent.len(), 1);
@@ -135,10 +146,10 @@ async fn cancels_and_reports_refusals() {
         r#"{"algoId":1,"clientAlgoId":"x","code":"200","msg":"success"}"#,
     )
     .await;
-    let outcome = client(&server).native().cancel_algo(&AlgoRef::Id(1)).await;
+    let outcome = client(&server).native().cancel_algo(&by_id(1)).await;
     assert!(matches!(outcome, AlgoOutcome::Accepted(())));
     let server = fixed(400, r#"{"code":-2011,"msg":"Unknown order sent."}"#).await;
-    match client(&server).native().cancel_algo(&AlgoRef::Id(1)).await {
+    match client(&server).native().cancel_algo(&by_id(1)).await {
         AlgoOutcome::Rejected(error) => assert_eq!(error.kind, ErrorKind::NotFound),
         other => panic!("{other:?}"),
     }
@@ -169,4 +180,16 @@ async fn reads_the_mark_price() {
     assert_eq!(mark.index, "47162.52152174".parse().unwrap());
     assert_eq!(mark.funding_rate, "-0.0001".parse().unwrap());
     assert_eq!(mark.next_funding, Timestamp(1798012800000));
+}
+
+#[tokio::test]
+async fn refuses_references_of_another_environment() {
+    let server = fixed(200, PLACED).await;
+    let native = client(&server).native();
+    let mut reference = by_id(1);
+    reference.venue = Environment::Live.venue_id();
+    let outcome = native.cancel_algo(&reference).await;
+    assert!(matches!(outcome, AlgoOutcome::NotSent(_)), "{outcome:?}");
+    assert!(native.algo_order(&reference).await.is_err());
+    assert!(server.requests().is_empty());
 }
