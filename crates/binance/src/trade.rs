@@ -43,24 +43,24 @@ pub struct UsdmOptions {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct OrderWire {
-    order_id: i64,
-    symbol: String,
-    status: String,
-    client_order_id: String,
-    side: SideWire,
+    pub(crate) order_id: i64,
+    pub(crate) symbol: String,
+    pub(crate) status: String,
+    pub(crate) client_order_id: String,
+    pub(crate) side: SideWire,
     #[serde(rename = "type")]
-    kind: String,
-    time_in_force: String,
-    price: Price,
-    avg_price: Option<Price>,
-    orig_qty: Qty,
-    executed_qty: Qty,
+    pub(crate) kind: String,
+    pub(crate) time_in_force: String,
+    pub(crate) price: Price,
+    pub(crate) avg_price: Option<Price>,
+    pub(crate) orig_qty: Qty,
+    pub(crate) executed_qty: Qty,
     #[serde(default)]
-    reduce_only: bool,
+    pub(crate) reduce_only: bool,
     #[serde(default)]
-    close_position: bool,
-    position_side: String,
-    time: Option<i64>,
+    pub(crate) close_position: bool,
+    pub(crate) position_side: String,
+    pub(crate) time: Option<i64>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -202,7 +202,7 @@ fn kind_code(kind: OrderKind) -> &'static str {
 }
 
 impl Usdm {
-    fn reference(&self, symbol: String, order_id: i64) -> OrderRef {
+    pub(crate) fn reference(&self, symbol: String, order_id: i64) -> OrderRef {
         OrderRef {
             instrument: InstrumentId::new(self.inner.venue.clone(), symbol),
             order_id: OrderId::new(order_id.to_string()),
@@ -210,7 +210,7 @@ impl Usdm {
         }
     }
 
-    fn order_from(&self, wire: OrderWire) -> Order {
+    pub(crate) fn order_from(&self, wire: OrderWire) -> Order {
         let side = wire.side.into();
         let reduces = wire.reduce_only || wire.close_position;
         Order {

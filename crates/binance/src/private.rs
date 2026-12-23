@@ -132,7 +132,7 @@ impl Usdm {
         Ok(())
     }
 
-    fn credentials(&self) -> Result<&Credentials, Error> {
+    pub(crate) fn credentials(&self) -> Result<&Credentials, Error> {
         self.inner.config.credentials.as_ref().ok_or_else(|| {
             let message = "this request needs an API key";
             Error::new(ErrorKind::Authentication, message)
@@ -175,6 +175,18 @@ impl Usdm {
                 result => return result,
             }
         }
+    }
+
+    /// Sends a request that is identified by the key alone and may be repeated
+    /// safely.
+    pub(crate) async fn keyed(&self, method: Method, path: &str) -> Result<Bytes, Error> {
+        let key = self.credentials()?.key.expose_secret();
+        let url = Query::new().url(&self.inner.config.endpoints.rest, path);
+        let build = || Ok(method.request(url.clone()).header("x-mbx-apikey", key));
+        let charges = [self.weight(1)];
+        let timeout = self.inner.config.timeout;
+        let response = self.inner.executor.query(&charges, timeout, build).await?;
+        self.accept(response)
     }
 
     /// Sends a signed request exactly once.

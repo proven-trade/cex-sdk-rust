@@ -62,7 +62,7 @@ fn classify(status: u16, code: Option<i64>) -> ErrorKind {
     match (status, code) {
         (418 | 429, _) | (_, Some(-1003 | -1015)) => ErrorKind::RateLimited,
         (_, Some(-1002 | -1022 | -2014 | -2015)) => ErrorKind::Authentication,
-        (_, Some(-2011 | -2013)) => ErrorKind::NotFound,
+        (_, Some(-1125 | -2011 | -2013)) => ErrorKind::NotFound,
         (_, Some(-2018 | -2019)) => ErrorKind::InsufficientBalance,
         (_, Some(-1007)) | (408, _) => ErrorKind::Timeout,
         (500.., _) | (_, Some(-1008)) => ErrorKind::Unavailable,
