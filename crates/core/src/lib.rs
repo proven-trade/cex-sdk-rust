@@ -6,8 +6,14 @@
 
 mod error;
 mod id;
+mod instrument;
 mod num;
+mod order;
 
 pub use error::{Error, ErrorKind, ValidationError};
 pub use id::{ClientOrderId, InstrumentId, OrderId, VenueId};
+pub use instrument::{
+    EquityInstrument, EquityKind, Instrument, PerpInstrument, PriceLimits, TickTable, Timestamp,
+};
 pub use num::{Money, ParseNumberError, Price, Qty, Rounding, is_multiple, quantize};
+pub use order::{OrderKind, OrderRequest, PositionEffect, Side, TimeInForce};
