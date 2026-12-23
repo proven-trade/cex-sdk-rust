@@ -100,6 +100,10 @@ pub trait PositionRead: Venue {
 ///
 /// Nothing here is retried automatically. After [`SubmitOutcome::Unknown`],
 /// use [`OrderEntry::lookup`] and decide what to do next.
+///
+/// Dropping one of these futures, for example with a timeout, also leaves the
+/// outcome unknown. Keep a ticket from [`OrderEntry::prepare`],
+/// [`OrderTicket::amend`] or [`OrderTicket::cancel`] to look it up.
 pub trait OrderEntry: Venue {
     /// Validates an order without sending it.
     ///
@@ -158,7 +162,10 @@ pub trait OrderAmend: OrderEntry {
 
 /// Queries the caller's orders.
 pub trait OrderQuery: Venue {
-    /// Fetches one order.
+    /// Fetches the state of exactly this order number.
+    ///
+    /// An amended order that got a new number is reported as
+    /// [`OrderStatus::Replaced`](crate::OrderStatus::Replaced), never as ended.
     fn order(&self, order: &OrderRef) -> impl Future<Output = Result<Order, Error>> + Send;
 
     /// Fetches open orders, for one instrument or for all.

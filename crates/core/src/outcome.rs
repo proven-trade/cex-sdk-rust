@@ -85,6 +85,31 @@ pub struct OrderTicket {
     pub created_at: Timestamp,
 }
 
+impl OrderTicket {
+    /// Creates the ticket of an amendment, to store before requesting it.
+    pub fn amend(order: &OrderRef, change: Amendment, now: Timestamp) -> Self {
+        let action = TicketAction::Amend {
+            order: order.clone(),
+            change,
+        };
+        Self::for_change(order, action, now)
+    }
+
+    /// Creates the ticket of a cancellation, to store before requesting it.
+    pub fn cancel(order: &OrderRef, now: Timestamp) -> Self {
+        Self::for_change(order, TicketAction::Cancel(order.clone()), now)
+    }
+
+    fn for_change(order: &OrderRef, action: TicketAction, now: Timestamp) -> Self {
+        Self {
+            instrument: order.instrument.clone(),
+            action,
+            client_order_id: None,
+            created_at: now,
+        }
+    }
+}
+
 /// A validated order that can be submitted once.
 ///
 /// It cannot be cloned, so sending the same prepared order twice does not
@@ -139,11 +164,14 @@ pub enum MatchBasis {
 
 /// Result of looking for the order behind a ticket.
 ///
-/// For a cancellation this is the original order's current state. For an
-/// amendment it is the order that is live now: where amending issues a new
-/// order number, adapters must follow it and never report only that the
-/// original ended.
+/// The answer is always the order as it lives now. Where amending issues a new
+/// order number, adapters follow it for every kind of ticket, so a live order
+/// is never reported as ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "lookups are rare and network-bound"
+)]
 pub enum Lookup {
     /// One order matched.
     Found {
@@ -185,7 +213,15 @@ mod tests {
             }),
             ..place.clone()
         };
-        for ticket in [place, cancel] {
+        let TicketAction::Cancel(order) = &cancel.action else {
+            unreachable!()
+        };
+        let change = Amendment {
+            price: "70200".parse().unwrap(),
+            qty: "2".parse().unwrap(),
+        };
+        let amend = OrderTicket::amend(order, change, Timestamp(5));
+        for ticket in [place, cancel, amend] {
             let json = serde_json::to_string(&ticket).unwrap();
             assert_eq!(serde_json::from_str::<OrderTicket>(&json).unwrap(), ticket);
         }
@@ -197,7 +233,7 @@ mod tests {
         for status in [Filled, Canceled, Rejected, Expired] {
             assert!(status.is_terminal(), "{status:?}");
         }
-        for status in [Pending, Accepted, PartiallyFilled, Unknown] {
+        for status in [Pending, Accepted, PartiallyFilled, Replaced, Unknown] {
             assert!(!status.is_terminal(), "{status:?}");
         }
     }

@@ -12,9 +12,10 @@ publish = false
 cex-core.workspace = true
 futures-util.workspace = true
 rust_decimal.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 trybuild.workspace = true
 
 [lints]

@@ -3,8 +3,9 @@
 
 use cex_core::{
     Amendment, ErrorKind, Instrument, Lookup, MarketChannel, MarketEvent, MarketStream, MatchBasis,
-    OrderAmend, OrderEntry, OrderKind, OrderQuery, OrderRequest, OrderStatus, PositionEffect,
-    PositionRead, Price, Qty, Rounding, Side, SubmitOutcome, TimeInForce,
+    OrderAmend, OrderEntry, OrderKind, OrderQuery, OrderRequest, OrderStatus, OrderTicket,
+    PositionEffect, PositionRead, Price, Qty, Rounding, Side, SubmitOutcome, TimeInForce,
+    Timestamp,
 };
 use cex_testkit::{FakeEquity, FakePerp, Fault, conformance};
 use futures_util::StreamExt;
@@ -51,7 +52,7 @@ where
     let amended = accepted(venue.amend(instrument, &order, change).await);
     assert_eq!(
         venue.order(&amended.order).await.unwrap().kind,
-        OrderKind::Limit(lower)
+        Some(OrderKind::Limit(lower))
     );
     accepted(venue.cancel(&amended.order).await);
     assert_eq!(
@@ -93,6 +94,11 @@ async fn both_venues_pass_the_shared_suite() {
     conformance::order_lifecycle(&perp, &perp.listed(), p("60000.0"), q("0.010")).await;
     let equity = FakeEquity::new();
     conformance::order_lifecycle(&equity, &equity.listed(), p("70000"), q("3")).await;
+
+    let (from, to) = (p("60000.0"), p("59000.0"));
+    conformance::amend_lifecycle(&perp, &perp.listed(), from, to, q("0.010")).await;
+    let (from, to) = (p("70000"), p("69000"));
+    conformance::amend_lifecycle(&equity, &equity.listed(), from, to, q("3")).await;
 }
 
 #[tokio::test]
@@ -209,7 +215,7 @@ async fn lose_amendment<V: OrderAmend + OrderQuery>(
     match venue.lookup(&ticket).await.unwrap() {
         Lookup::Found { order, .. } => {
             assert_eq!(order.status, OrderStatus::Accepted);
-            assert_eq!(order.kind, OrderKind::Limit(to));
+            assert_eq!(order.kind, Some(OrderKind::Limit(to)));
         }
         other => panic!("expected the amended order, got {other:?}"),
     }
@@ -226,4 +232,49 @@ async fn a_lost_amendment_leads_to_the_live_order() {
     let fault = || equity.inject(Fault::AfterAccept);
     let prices = (p("70000"), p("69000"));
     lose_amendment(&equity, &equity.listed(), fault, prices, q("3")).await;
+}
+
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "must end as canceled")]
+async fn the_shared_suite_catches_cancels_that_do_nothing() {
+    let venue = FakePerp::new();
+    let request = OrderRequest::limit(Side::Buy, PositionEffect::Open, p("60000.0"), q("0.010"));
+    let ack = accepted(venue.place(&venue.listed(), request).await);
+    venue.inject(Fault::Ignore);
+    conformance::cancel_and_confirm(&venue, &ack.order).await;
+}
+
+#[tokio::test]
+async fn a_replaced_order_never_looks_dead() {
+    let venue = FakeEquity::new();
+    let listed = venue.listed();
+    let request = OrderRequest::limit(Side::Buy, PositionEffect::Open, p("70000"), q("3"));
+    let prepared = venue.prepare(&listed, request).unwrap();
+    let place_ticket = prepared.ticket().clone();
+    let original = accepted(venue.submit(prepared).await).order;
+    let order = venue.order(&original).await.unwrap();
+    let change = Amendment {
+        price: p("69000"),
+        qty: q("3"),
+    };
+    let live = accepted(venue.amend(&listed, &order, change).await).order;
+    assert_ne!(live, original);
+
+    let replaced = venue.order(&original).await.unwrap();
+    assert_eq!(replaced.status, OrderStatus::Replaced);
+    assert_eq!(replaced.replaced_by.as_ref(), Some(&live));
+    assert!(!replaced.status.is_terminal());
+
+    let cancel_ticket = OrderTicket::cancel(&original, Timestamp(0));
+    let amend_ticket = OrderTicket::amend(&original, change, Timestamp(0));
+    for ticket in [place_ticket, cancel_ticket, amend_ticket] {
+        match venue.lookup(&ticket).await.unwrap() {
+            Lookup::Found { order, .. } => {
+                assert_eq!(order.reference, live, "{ticket:?}");
+                assert_eq!(order.status, OrderStatus::Accepted);
+            }
+            other => panic!("expected the live order, got {other:?}"),
+        }
+    }
+    assert_eq!(venue.open_orders(None).await.unwrap().len(), 1);
 }

@@ -128,12 +128,16 @@ pub enum OrderStatus {
     Rejected,
     /// Ended by its time in force.
     Expired,
+    /// Lives on under the number in [`Order::replaced_by`].
+    Replaced,
     /// The venue reported a state the SDK does not know.
     Unknown,
 }
 
 impl OrderStatus {
-    /// Reports whether the order can no longer change.
+    /// Reports whether the order is over.
+    ///
+    /// [`OrderStatus::Replaced`] is not: the order continues under a new number.
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
@@ -151,8 +155,15 @@ pub struct Order {
     pub client_order_id: Option<ClientOrderId>,
     /// Buy or sell.
     pub side: Side,
-    /// Limit or market.
-    pub kind: OrderKind,
+    /// Limit or market. `None` for venue-specific types, which orders placed
+    /// outside this SDK can have; see [`Order::venue_kind`].
+    pub kind: Option<OrderKind>,
+    /// The venue's own order type code.
+    pub venue_kind: Option<String>,
+    /// Applied duration, if the venue reports it.
+    pub tif: Option<TimeInForce>,
+    /// Whether the order may open exposure, if the venue reports it.
+    pub effect: Option<PositionEffect>,
     /// Total ordered quantity.
     pub qty: Qty,
     /// Quantity filled so far.
@@ -161,6 +172,9 @@ pub struct Order {
     pub average_price: Option<Price>,
     /// Life cycle state.
     pub status: OrderStatus,
+    /// The order that took over after an amendment, on venues that issue a new
+    /// number. Set exactly when the status is [`OrderStatus::Replaced`].
+    pub replaced_by: Option<OrderRef>,
     /// Acceptance time.
     pub created_at: Option<Timestamp>,
 }

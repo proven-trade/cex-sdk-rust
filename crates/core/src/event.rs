@@ -4,7 +4,7 @@ use std::pin::Pin;
 
 use futures_core::Stream;
 
-use crate::{Error, Fill, Order, OrderBook, Trade};
+use crate::{Error, Fill, InstrumentId, Order, OrderBook, Trade};
 
 /// Boxed event stream.
 ///
@@ -35,7 +35,12 @@ pub enum MarketEvent {
     /// Public trade.
     Trade(Trade),
     /// Events may be missing before this point.
-    Gap(GapReason),
+    Gap {
+        /// Why.
+        reason: GapReason,
+        /// Affected instrument. `None` means every subscribed one.
+        instrument: Option<InstrumentId>,
+    },
 }
 
 /// Event about the caller's own orders.

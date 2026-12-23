@@ -11,12 +11,32 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 pub struct ParseNumberError;
 
 fn parse_exact(text: &str) -> Result<Decimal, ParseNumberError> {
-    let parsed = if text.contains(['e', 'E']) {
-        Decimal::from_scientific(text)
-    } else {
-        Decimal::from_str_exact(text)
+    let Some((mantissa, exponent)) = text.split_once(['e', 'E']) else {
+        return Decimal::from_str_exact(text).map_err(|_| ParseNumberError);
     };
-    parsed.map_err(|_| ParseNumberError)
+    // `Decimal::from_scientific` rounds long mantissas, so scale by hand.
+    let mantissa = Decimal::from_str_exact(mantissa).map_err(|_| ParseNumberError)?;
+    let exponent: i32 = exponent.parse().map_err(|_| ParseNumberError)?;
+    shift(mantissa.normalize(), exponent).ok_or(ParseNumberError)
+}
+
+/// Multiplies by a power of ten, or returns `None` if that is not exact.
+fn shift(value: Decimal, exponent: i32) -> Option<Decimal> {
+    if value.is_zero() {
+        return Some(Decimal::ZERO);
+    }
+    let mut mantissa = value.mantissa();
+    let mut scale = i32::try_from(value.scale()).ok()?.checked_sub(exponent)?;
+    // `10e-29` fits only as `1e-28`.
+    while scale > Decimal::MAX_SCALE as i32 && mantissa % 10 == 0 {
+        mantissa /= 10;
+        scale -= 1;
+    }
+    if let Ok(scale) = u32::try_from(scale) {
+        return Decimal::try_from_i128_with_scale(mantissa, scale).ok();
+    }
+    let factor = 10_i128.checked_pow(scale.unsigned_abs())?;
+    Decimal::try_from_i128_with_scale(mantissa.checked_mul(factor)?, 0).ok()
 }
 
 macro_rules! number {
@@ -148,6 +168,29 @@ mod tests {
                 .parse::<Price>()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn exponents_never_round() {
+        for text in [
+            "0.12345678901234567890123456789012e0",
+            "1.00000000000000000000000000004e0",
+            "1e-29",
+            "1e29",
+            "1e",
+            "e5",
+            "1e999999999999",
+        ] {
+            assert!(text.parse::<Price>().is_err(), "{text}");
+        }
+        for (text, plain) in [
+            ("1.5E+3", "1500"),
+            ("-2.50e-1", "-0.25"),
+            ("0e-40", "0"),
+            ("10e-29", "0.0000000000000000000000000001"),
+        ] {
+            assert_eq!(text.parse::<Price>(), plain.parse(), "{text}");
+        }
     }
 
     #[test]

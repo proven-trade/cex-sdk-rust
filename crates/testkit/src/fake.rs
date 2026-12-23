@@ -22,6 +22,8 @@ pub enum Fault {
     AfterAccept,
     /// The venue refuses the request.
     Reject,
+    /// The venue acknowledges the request but never acts on it.
+    Ignore,
 }
 
 /// What distinguishes one fake venue from another.
@@ -119,17 +121,18 @@ struct State {
     prepared: i64,
     submissions: usize,
     fault: Option<Fault>,
-    /// Original and replacement of every renumbered order.
-    replaced: Vec<(OrderRef, OrderRef)>,
 }
 
 impl State {
-    fn latest(&self, order: &OrderRef) -> OrderRef {
+    fn latest<'a>(&'a self, order: &'a Order) -> &'a Order {
         let mut current = order;
-        while let Some((_, next)) = self.replaced.iter().find(|(old, _)| old == current) {
-            current = next;
+        while let Some(next) = &current.replaced_by {
+            match self.orders.iter().find(|order| order.reference == *next) {
+                Some(order) => current = order,
+                None => break,
+            }
         }
-        current.clone()
+        current
     }
 
     fn find(&mut self, reference: &OrderRef) -> Result<&mut Order, Error> {
@@ -201,19 +204,19 @@ impl<P: Profile> FakeVenue<P> {
             let error = Error::new(ErrorKind::Venue, "refused by the venue");
             return SubmitOutcome::Rejected(Rejection(error));
         }
+        if fault == Some(Fault::Ignore) {
+            let orders = state.orders.clone();
+            let result = handle(&mut state);
+            state.orders = orders;
+            return result.map_or_else(
+                |error| SubmitOutcome::Rejected(Rejection(error)),
+                SubmitOutcome::Accepted,
+            );
+        }
         match handle(&mut state) {
             _ if fault == Some(Fault::AfterAccept) => SubmitOutcome::Unknown(ticket),
             Ok(value) => SubmitOutcome::Accepted(value),
             Err(error) => SubmitOutcome::Rejected(Rejection(error)),
-        }
-    }
-
-    fn change_ticket(&self, order: &OrderRef, action: TicketAction) -> OrderTicket {
-        OrderTicket {
-            instrument: order.instrument.clone(),
-            action,
-            client_order_id: None,
-            created_at: Timestamp(0),
         }
     }
 }
@@ -297,7 +300,10 @@ impl<P: Profile> OrderEntry for FakeVenue<P> {
                 reference: reference.clone(),
                 client_order_id: client_order_id.clone(),
                 side: request.side,
-                kind: request.kind,
+                kind: Some(request.kind),
+                venue_kind: None,
+                tif: Some(P::RESTING),
+                effect: Some(request.effect),
                 qty: request.qty,
                 filled: if trades { request.qty } else { Qty::ZERO },
                 average_price: trades.then_some(traded_at),
@@ -306,6 +312,7 @@ impl<P: Profile> OrderEntry for FakeVenue<P> {
                 } else {
                     OrderStatus::Accepted
                 },
+                replaced_by: None,
                 created_at: Some(Timestamp(0)),
             });
             Ok(OrderAck {
@@ -317,60 +324,58 @@ impl<P: Profile> OrderEntry for FakeVenue<P> {
     }
 
     async fn cancel(&self, order: &OrderRef) -> SubmitOutcome<CancelAccepted> {
-        let ticket = self.change_ticket(order, TicketAction::Cancel(order.clone()));
-        self.send(ticket, |state| {
+        self.send(OrderTicket::cancel(order, Timestamp(0)), |state| {
             let order = state.find(order)?;
-            if order.status.is_terminal() {
-                return Err(Error::new(ErrorKind::NotFound, "the order is not open"));
-            }
+            ensure_open(order)?;
             order.status = OrderStatus::Canceled;
             Ok(CancelAccepted)
         })
     }
 
     async fn lookup(&self, ticket: &OrderTicket) -> Result<Lookup, Error> {
-        let mut state = self.state();
-        let (side, kind, qty) = match &ticket.action {
-            TicketAction::Amend { order, .. } | TicketAction::Cancel(order) => {
-                let latest = match &ticket.action {
-                    TicketAction::Amend { .. } => state.latest(order),
-                    _ => order.clone(),
-                };
-                return Ok(match state.find(&latest) {
-                    Ok(order) => Lookup::Found {
-                        order: order.clone(),
-                        matched: MatchBasis::ExactId,
-                    },
-                    Err(_) => Lookup::NotFound,
-                });
+        let state = self.state();
+        let matches = |order: &&Order| match (&ticket.action, &ticket.client_order_id) {
+            (TicketAction::Amend { order: target, .. } | TicketAction::Cancel(target), _) => {
+                order.reference == *target
             }
-            TicketAction::Place {
-                side, kind, qty, ..
-            } => (*side, *kind, *qty),
+            (TicketAction::Place { .. }, Some(id)) => order.client_order_id.as_ref() == Some(id),
+            (
+                TicketAction::Place {
+                    side, kind, qty, ..
+                },
+                None,
+            ) => (order.side, order.kind, order.qty) == (*side, Some(*kind), *qty),
         };
-        let mut found: Vec<Order> = state
-            .orders
-            .iter()
-            .filter(|order| match &ticket.client_order_id {
-                Some(id) => order.client_order_id.as_ref() == Some(id),
-                None => (order.side, order.kind, order.qty) == (side, kind, qty),
-            })
-            .cloned()
-            .collect();
-        let matched = if ticket.client_order_id.is_some() {
-            MatchBasis::ExactId
-        } else {
+        let mut found: Vec<Order> = Vec::new();
+        for order in state.orders.iter().filter(matches) {
+            let live = state.latest(order);
+            if !found.contains(live) {
+                found.push(live.clone());
+            }
+        }
+        let by_attributes =
+            matches!(ticket.action, TicketAction::Place { .. }) && ticket.client_order_id.is_none();
+        let matched = if by_attributes {
             MatchBasis::Attributes
+        } else {
+            MatchBasis::ExactId
         };
-        Ok(match (found.pop(), found.is_empty()) {
-            (None, _) => Lookup::NotFound,
-            (Some(order), true) => Lookup::Found { order, matched },
-            (Some(order), false) => {
-                found.push(order);
-                Lookup::Ambiguous(found)
-            }
+        Ok(match found.len() {
+            0 => Lookup::NotFound,
+            1 => Lookup::Found {
+                order: found.remove(0),
+                matched,
+            },
+            _ => Lookup::Ambiguous(found),
         })
     }
+}
+
+fn ensure_open(order: &Order) -> Result<(), Error> {
+    if order.status.is_terminal() || order.status == OrderStatus::Replaced {
+        return Err(Error::new(ErrorKind::NotFound, "the order is not open"));
+    }
+    Ok(())
 }
 
 impl<P: Profile> OrderAmend for FakeVenue<P> {
@@ -384,29 +389,19 @@ impl<P: Profile> OrderAmend for FakeVenue<P> {
         if let Err(error) = instrument.check(&kind, change.qty, Timestamp(0)) {
             return SubmitOutcome::NotSent(error.into());
         }
-        let ticket = self.change_ticket(
-            &order.reference,
-            TicketAction::Amend {
-                order: order.reference.clone(),
-                change,
-            },
-        );
+        let ticket = OrderTicket::amend(&order.reference, change, Timestamp(0));
         self.send(ticket, |state| {
             let next_id = OrderId::new((state.orders.len() + 1).to_string());
             let current = state.find(&order.reference)?;
-            if current.status.is_terminal() {
-                return Err(Error::new(ErrorKind::NotFound, "the order is not open"));
-            }
+            ensure_open(current)?;
             let mut amended = current.clone();
-            amended.kind = kind;
+            amended.kind = Some(kind);
             amended.qty = change.qty;
             if P::AMEND_RENUMBERS {
-                current.status = OrderStatus::Canceled;
                 amended.reference.order_id = next_id;
+                current.status = OrderStatus::Replaced;
+                current.replaced_by = Some(amended.reference.clone());
                 state.orders.push(amended.clone());
-                state
-                    .replaced
-                    .push((order.reference.clone(), amended.reference.clone()));
             } else {
                 *current = amended.clone();
             }
@@ -427,7 +422,7 @@ impl<P: Profile> OrderQuery for FakeVenue<P> {
     async fn open_orders(&self, id: Option<&InstrumentId>) -> Result<Vec<Order>, Error> {
         let state = self.state();
         let open = state.orders.iter().filter(|order| {
-            !order.status.is_terminal() && id.is_none_or(|id| *id == order.reference.instrument)
+            ensure_open(order).is_ok() && id.is_none_or(|id| *id == order.reference.instrument)
         });
         Ok(open.cloned().collect())
     }
