@@ -10,17 +10,22 @@ repository.workspace = true
 [dependencies]
 cex-core.workspace = true
 cex-runtime.workspace = true
+encoding_rs.workspace = true
 fastrand.workspace = true
+rust_decimal.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 cex-testkit.workspace = true
+encoding_rs.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+zip.workspace = true
 
 [lints]
 workspace = true

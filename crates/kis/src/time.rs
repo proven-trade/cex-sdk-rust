@@ -1,0 +1,139 @@
+//! Korean dates and times. Korea has no daylight saving time.
+
+use std::fmt;
+use std::ops::Range;
+
+use cex_core::Timestamp;
+
+const DAY: i64 = 24 * HOUR;
+const HOUR: i64 = 60 * 60 * 1000;
+const OFFSET: i64 = 9 * HOUR;
+
+/// Calendar day in Korea.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct Date(i64);
+
+impl Date {
+    pub(crate) fn of(time: Timestamp) -> Self {
+        Self(time.0.saturating_add(OFFSET).div_euclid(DAY))
+    }
+
+    /// Reads `YYYYMMDD`.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        if text.len() != 8 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let part = |range: Range<usize>| text.get(range)?.parse::<i64>().ok();
+        let (year, month, day) = (part(0..4)?, part(4..6)?, part(6..8)?);
+        // Days from a civil date, counting years from March.
+        let shifted = if month <= 2 { year - 1 } else { year };
+        let month_index = (month + 9) % 12;
+        let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+        let days = 365 * shifted + shifted / 4 - shifted / 100 + shifted / 400 + day_of_year;
+        let date = Self(days - 719_468);
+        // Refuses dates such as February 30.
+        (date.to_string() == text).then_some(date)
+    }
+
+    pub(crate) fn plus(self, days: i64) -> Self {
+        Self(self.0 + days)
+    }
+
+    /// Returns the Monday of the same week.
+    pub(crate) fn monday(self) -> Self {
+        Self(self.0 - (self.0 + 3).rem_euclid(7))
+    }
+
+    pub(crate) fn is_weekend(self) -> bool {
+        self.0 - self.monday().0 >= 5
+    }
+
+    /// Returns the time so many minutes after midnight.
+    pub(crate) fn at(self, minutes: i64) -> Timestamp {
+        Timestamp(self.0 * DAY - OFFSET + minutes * 60_000)
+    }
+
+    /// Adds a time of day in the form `HHMMSS`.
+    pub(crate) fn time(self, text: &str) -> Option<Timestamp> {
+        if text.len() != 6 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let part = |range: Range<usize>| text.get(range)?.parse::<i64>().ok();
+        let (hours, minutes, seconds) = (part(0..2)?, part(2..4)?, part(4..6)?);
+        let valid = hours < 24 && minutes < 60 && seconds < 60;
+        valid.then(|| Timestamp(self.at(hours * 60 + minutes).0 + seconds * 1000))
+    }
+}
+
+/// Formats as `YYYYMMDD`.
+impl fmt::Display for Date {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let days = self.0 + 719_468;
+        let era = days.div_euclid(146_097);
+        let day_of_era = days.rem_euclid(146_097);
+        let year_of_era =
+            (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+        let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+        let month_index = (5 * day_of_year + 2) / 153;
+        let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+        let month = (month_index + 2) % 12 + 1;
+        let year = year_of_era + era * 400 + i64::from(month <= 2);
+        write!(f, "{year:04}{month:02}{day:02}")
+    }
+}
+
+/// Returns the time of day as `HHMMSS`.
+pub(crate) fn time_of_day(time: Timestamp) -> String {
+    let seconds = (time.0.saturating_add(OFFSET)).rem_euclid(DAY) / 1000;
+    format!(
+        "{:02}{:02}{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_dates_both_ways() {
+        for (text, midnight) in [
+            ("19700101", -32_400_000),
+            ("20000229", 951_750_000_000),
+            ("20231114", 1_699_887_600_000),
+            ("20241231", 1_735_570_800_000),
+        ] {
+            let date = Date::parse(text).unwrap();
+            assert_eq!(date.at(0), Timestamp(midnight), "{text}");
+            assert_eq!(date.to_string(), text);
+            assert_eq!(Date::of(Timestamp(midnight)), date);
+            assert_eq!(Date::of(Timestamp(midnight - 1)), date.plus(-1));
+        }
+        for bad in [
+            "", "2023111", "20230230", "20231301", "2023111a", "+2023111",
+        ] {
+            assert_eq!(Date::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn converts_times() {
+        let date = Date::parse("20231114").unwrap();
+        let time = date.time("152959").unwrap();
+        assert_eq!(time, Timestamp(1_699_943_399_000));
+        assert_eq!(time_of_day(time), "152959");
+        for bad in ["", "240000", "096000", "15295", "15:295"] {
+            assert_eq!(date.time(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn knows_weekends() {
+        let monday = Date::parse("20231113").unwrap();
+        let weekend: Vec<_> = (0..7).map(|days| monday.plus(days).is_weekend()).collect();
+        assert_eq!(weekend, [false, false, false, false, false, true, true]);
+        assert!((0..7).all(|days| monday.plus(days).monday() == monday));
+    }
+}

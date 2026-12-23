@@ -16,6 +16,7 @@ use tokio::time::{Instant, timeout};
 
 use crate::client::{Kis, remaining};
 use crate::error;
+use crate::time::Date;
 
 /// A token is replaced this many milliseconds before it expires.
 const RENEWAL: i64 = 60 * 60 * 1000;
@@ -205,6 +206,12 @@ impl Tokens {
     }
 }
 
+/// Reads `YYYY-MM-DD HH:MM:SS`.
+fn korean_time(text: &str) -> Option<Timestamp> {
+    let (date, time) = text.trim().split_once(' ')?;
+    Date::parse(&date.replace('-', ""))?.time(&time.replace(':', ""))
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -359,12 +366,17 @@ impl Kis {
         struct Issued {
             access_token: String,
             expires_in: i64,
+            access_token_token_expired: Option<String>,
         }
         let issued: Issued = error::decode(&response.body)?;
-        let expires = self
-            .now()
-            .0
-            .saturating_add(issued.expires_in.saturating_mul(1000));
+        let now = self.now().0;
+        let expires = now.saturating_add(issued.expires_in.saturating_mul(1000));
+        // The venue may have returned an older token. A time in the past can
+        // only mean that the clock of this computer is wrong.
+        let stated = issued.access_token_token_expired;
+        let stated = stated.and_then(|text| korean_time(&text));
+        let stated = stated.filter(|stated| stated.0 > now);
+        let expires = stated.map_or(expires, |stated| stated.0.min(expires));
         let token = Token::new(issued.access_token, Timestamp(expires));
         inner.tokens.state().issued = Some(Instant::now());
         if let Err(error) = inner.config.tokens.save(&inner.tokens.name, &token) {

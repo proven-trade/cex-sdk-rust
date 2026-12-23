@@ -57,17 +57,27 @@ fn refusal(status: u16, body: Body) -> Error {
 
 /// Whether the venue refused the token rather than the request.
 pub(crate) fn concerns_token(error: &Error) -> bool {
-    matches!(error.venue_code.as_deref(), Some("EGW00121" | "EGW00123"))
+    matches!(
+        error.venue_code.as_deref(),
+        Some("EGW00121" | "EGW00122" | "EGW00123")
+    )
 }
 
 fn classify(status: u16, code: Option<&str>) -> ErrorKind {
     match (status, code) {
         (_, Some("EGW00133" | "EGW00201" | "EGW00215")) | (429, _) => ErrorKind::RateLimited,
-        (_, Some("EGW00103" | "EGW00105" | "EGW00121" | "EGW00123")) => ErrorKind::Authentication,
+        (_, Some("EGW00301" | "EGW00302")) | (408, None) => ErrorKind::Timeout,
+        (_, Some("EGW00001" | "EGW00002" | "EGW00202" | "EGW00203" | "EGW00300")) => {
+            ErrorKind::Unavailable
+        }
+        (_, Some("EGW00003" | "EGW00004" | "EGW00206" | "EGW00207")) => ErrorKind::Permission,
+        (_, Some("EGW00102" | "EGW00103" | "EGW00104" | "EGW00105" | "EGW00304")) => {
+            ErrorKind::Authentication
+        }
+        (_, Some("EGW00121" | "EGW00122" | "EGW00123")) => ErrorKind::Authentication,
         (_, Some(_)) => ErrorKind::Venue,
         (401, None) => ErrorKind::Authentication,
         (403, None) => ErrorKind::Permission,
-        (408, None) => ErrorKind::Timeout,
         (500.., None) => ErrorKind::Unavailable,
         // A success status without the usual body.
         (200..300, None) => ErrorKind::Decode,

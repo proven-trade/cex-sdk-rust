@@ -58,7 +58,7 @@ pub enum Reply {
         /// Additional headers.
         headers: Vec<(String, String)>,
         /// Response body.
-        body: String,
+        body: Vec<u8>,
     },
     /// Closes the connection without a response.
     Drop,
@@ -66,7 +66,7 @@ pub enum Reply {
 
 impl Reply {
     /// Responds with a status and body.
-    pub fn new(status: u16, body: impl Into<String>) -> Self {
+    pub fn new(status: u16, body: impl Into<Vec<u8>>) -> Self {
         Self::Send {
             status,
             headers: Vec::new(),
@@ -234,8 +234,8 @@ async fn serve(
             response.push_str(&format!("{name}: {value}\r\n"));
         }
         response.push_str("\r\n");
-        response.push_str(&body);
-        if stream.write_all(response.as_bytes()).await.is_err() {
+        let response = [response.into_bytes(), body].concat();
+        if stream.write_all(&response).await.is_err() {
             return;
         }
     }

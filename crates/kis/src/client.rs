@@ -4,16 +4,20 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cex_core::{Error, ErrorKind, Timestamp, VenueId};
+use cex_core::{EquityInstrument, Error, ErrorKind, InstrumentId, Timestamp, Venue, VenueId};
 use cex_runtime::{
     Bytes, Charge, Clock, Executor, Http, HttpConfig, Limiter, Priority, Query, Request, Rule,
 };
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
 use tokio::time::Instant;
 
+use crate::catalog::Listings;
 use crate::error;
+use crate::session::Calendar;
 use crate::token::{MemoryStore, Token, TokenStore, Tokens};
+use crate::trade::KisOptions;
 
 /// Longest accepted time limit.
 const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
@@ -43,7 +47,10 @@ impl Environment {
             Self::Live => "https://openapi.koreainvestment.com:9443",
             Self::Paper => "https://openapivts.koreainvestment.com:29443",
         };
-        Endpoints { rest: rest.into() }
+        Endpoints {
+            rest: rest.into(),
+            master: "https://new.real.download.dws.co.kr/common/master".into(),
+        }
     }
 }
 
@@ -52,6 +59,8 @@ impl Environment {
 pub struct Endpoints {
     /// REST API.
     pub rest: String,
+    /// Product lists, which are the same for all environments.
+    pub master: String,
 }
 
 /// App key pair. `Debug` shows neither part.
@@ -189,7 +198,10 @@ pub(crate) struct Page {
 pub(crate) struct Inner {
     pub(crate) config: Config,
     pub(crate) executor: Executor,
+    pub(crate) venue: VenueId,
     pub(crate) tokens: Tokens,
+    pub(crate) listings: Mutex<Option<Arc<Listings>>>,
+    pub(crate) calendar: Mutex<Option<Calendar>>,
     clock: Clock,
     /// Rate limit of the app key.
     requests: Arc<str>,
@@ -246,6 +258,9 @@ impl Kis {
         Ok(Self {
             inner: Arc::new(Inner {
                 tokens: Tokens::new(name, issues),
+                venue,
+                listings: Mutex::default(),
+                calendar: Mutex::default(),
                 config,
                 executor,
                 clock: Clock::new(),
@@ -271,7 +286,19 @@ impl Kis {
         query: &Query,
         next: bool,
     ) -> Result<Page, Error> {
-        let deadline = self.deadline();
+        self.query_until(self.deadline(), call, priority, query, next)
+            .await
+    }
+
+    /// Like [`Kis::query`], for queries that share a time limit.
+    pub(crate) async fn query_until(
+        &self,
+        deadline: Instant,
+        call: Call,
+        priority: Priority,
+        query: &Query,
+        next: bool,
+    ) -> Result<Page, Error> {
         let transaction = self.transaction(call)?;
         let url = query.url(&self.inner.config.endpoints.rest, call.path);
         let charges = [Charge::new(self.inner.requests.clone(), 1)];
@@ -307,6 +334,15 @@ impl Kis {
         }
     }
 
+    /// Returns the code, or refuses instruments of other venues.
+    pub(crate) fn code<'a>(&self, id: &'a InstrumentId) -> Result<&'a str, Error> {
+        if id.venue == self.inner.venue {
+            return Ok(&id.code);
+        }
+        let message = format!("{id} does not belong to {}", self.inner.venue);
+        Err(Error::new(ErrorKind::Validation, message))
+    }
+
     fn transaction(&self, call: Call) -> Result<&'static str, Error> {
         let id = match self.inner.config.environment {
             Environment::Live => Some(call.live),
@@ -324,6 +360,15 @@ impl Kis {
             .header("appsecret", credentials.secret.expose_secret())
             .header("tr_id", transaction)
             .header("custtype", "P")
+    }
+}
+
+impl Venue for Kis {
+    type Instrument = EquityInstrument;
+    type OrderOptions = KisOptions;
+
+    fn id(&self) -> VenueId {
+        self.inner.venue.clone()
     }
 }
 

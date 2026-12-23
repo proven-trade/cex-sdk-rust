@@ -9,6 +9,7 @@ use cex_runtime::{Clock, Priority, Query};
 use cex_testkit::mock::{MockRequest, MockServer, Reply};
 
 use crate::client::{Call, Page};
+use crate::time::{Date, time_of_day};
 use crate::{
     Account, Config, Credentials, Environment, FileStore, Kis, MemoryStore, Token, TokenStore,
 };
@@ -269,6 +270,42 @@ async fn hides_secrets() {
     let shown = format!("{client:?} {error:?} {error} {token:?} {store:?}");
     for secret in ["app-key", "app-secret", "the-token", "12345678"] {
         assert!(!shown.contains(secret), "{shown}");
+    }
+}
+
+/// A repeated request returns the old token, which expires earlier.
+#[tokio::test]
+async fn believes_the_expiry_time_of_the_venue() {
+    // Whole seconds, like the venue.
+    let soon = hours(2).0 / 1000 * 1000;
+    for (stated, expected) in [(soon, Some(soon)), (soon - 7 * 86_400_000, None)] {
+        let stated = Timestamp(stated);
+        let (date, time) = (Date::of(stated).to_string(), time_of_day(stated));
+        let body = format!(
+            r#"{{"access_token":"a","expires_in":86400,
+            "access_token_token_expired":"{}-{}-{} {}:{}:{}"}}"#,
+            &date[..4],
+            &date[4..6],
+            &date[6..],
+            &time[..2],
+            &time[2..4],
+            &time[4..]
+        );
+        let server = MockServer::start(move |request| match request.path.as_str() {
+            TOKEN => Reply::new(200, body.clone()),
+            _ => Reply::new(200, r#"{"rt_cd":"0"}"#),
+        })
+        .await;
+        let store = Arc::new(MemoryStore::default());
+        let client = client(&server, store.clone());
+        // With a wrong clock, the second request must not fail either.
+        ask(&client).await.unwrap();
+        ask(&client).await.unwrap();
+        let token = store.load(client.token_name()).unwrap().unwrap();
+        match expected {
+            Some(expires) => assert_eq!(token.expires().0, expires),
+            None => assert!(token.expires() > hours(23)),
+        }
     }
 }
 
