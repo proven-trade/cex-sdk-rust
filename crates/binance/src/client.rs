@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use cex_core::{Error, ErrorKind, InstrumentId, PerpInstrument, Timestamp, Venue, VenueId};
 use cex_runtime::{
-    Bytes, Charge, Clock, Executor, Http, HttpConfig, Limiter, Priority, Request, Response, Rule,
+    Bytes, Charge, Clock, Executor, Http, HttpConfig, Limiter, Priority, Query, Request, Response,
+    Rule,
 };
 use secrecy::SecretString;
 
@@ -310,44 +311,5 @@ impl Venue for Usdm {
 
     fn id(&self) -> VenueId {
         self.inner.venue.clone()
-    }
-}
-
-/// Query string under construction.
-#[derive(Clone, Default)]
-pub(crate) struct Query(String);
-
-impl Query {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    #[must_use]
-    pub(crate) fn with(mut self, name: &str, value: impl fmt::Display) -> Self {
-        if !self.0.is_empty() {
-            self.0.push('&');
-        }
-        self.0.push_str(name);
-        self.0.push('=');
-        for byte in value.to_string().bytes() {
-            if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
-                self.0.push(char::from(byte));
-            } else {
-                self.0.push_str(&format!("%{byte:02X}"));
-            }
-        }
-        self
-    }
-
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    pub(crate) fn url(&self, base: &str, path: &str) -> String {
-        if self.0.is_empty() {
-            format!("{base}{path}")
-        } else {
-            format!("{base}{path}?{}", self.0)
-        }
     }
 }

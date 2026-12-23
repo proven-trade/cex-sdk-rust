@@ -10,9 +10,10 @@ use cex_core::{
 use cex_runtime::Priority;
 use serde::Deserialize;
 
-use crate::client::{Query, Usdm};
+use crate::client::Usdm;
 use crate::error::decode;
 use crate::private::{Failure, Method, outcome};
+use cex_runtime::Query;
 
 const ORDER: &str = "/fapi/v1/order";
 /// Most fills Binance returns at once.

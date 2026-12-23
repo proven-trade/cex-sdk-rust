@@ -1,0 +1,332 @@
+//! Connection to the venue.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use cex_core::{Error, ErrorKind, Timestamp, VenueId};
+use cex_runtime::{
+    Bytes, Charge, Clock, Executor, Http, HttpConfig, Limiter, Priority, Query, Request, Rule,
+};
+use secrecy::{ExposeSecret, SecretString};
+use sha2::{Digest, Sha256};
+use tokio::time::Instant;
+
+use crate::error;
+use crate::token::{MemoryStore, Token, TokenStore, Tokens};
+
+/// Longest accepted time limit.
+const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Which KIS to talk to. There is deliberately no default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Environment {
+    /// Real money.
+    Live,
+    /// Paper trading (모의투자). It has its own app keys and accounts, and lacks
+    /// some functions.
+    Paper,
+}
+
+impl Environment {
+    /// Returns the venue identifier. Instruments and tickets of one
+    /// environment are refused by the other.
+    pub const fn venue_id(self) -> VenueId {
+        match self {
+            Self::Live => VenueId::new("kis"),
+            Self::Paper => VenueId::new("kis-paper"),
+        }
+    }
+
+    fn endpoints(self) -> Endpoints {
+        let rest = match self {
+            Self::Live => "https://openapi.koreainvestment.com:9443",
+            Self::Paper => "https://openapivts.koreainvestment.com:29443",
+        };
+        Endpoints { rest: rest.into() }
+    }
+}
+
+/// Base URLs without trailing slashes.
+#[derive(Clone, Debug)]
+pub struct Endpoints {
+    /// REST API.
+    pub rest: String,
+}
+
+/// App key pair. `Debug` shows neither part.
+#[derive(Clone)]
+pub struct Credentials {
+    pub(crate) key: SecretString,
+    pub(crate) secret: SecretString,
+}
+
+impl Credentials {
+    /// Creates credentials from an app key and its secret.
+    pub fn new(app_key: impl Into<String>, app_secret: impl Into<String>) -> Self {
+        Self {
+            key: SecretString::from(app_key.into()),
+            secret: SecretString::from(app_secret.into()),
+        }
+    }
+
+    /// Returns a name for the app key that does not reveal it.
+    fn fingerprint(&self) -> String {
+        let digest = Sha256::digest(self.key.expose_secret());
+        digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credentials").finish_non_exhaustive()
+    }
+}
+
+/// Securities account. `Debug` does not show it.
+#[derive(Clone)]
+pub struct Account {
+    pub(crate) number: String,
+    pub(crate) product: String,
+}
+
+impl Account {
+    /// Creates an account from the first eight digits of its number and the
+    /// two-digit product code, which is usually `01`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a part has another format.
+    pub fn new(number: impl Into<String>, product: impl Into<String>) -> Result<Self, Error> {
+        let (number, product) = (number.into(), product.into());
+        let digits = |text: &str, count| {
+            text.len() == count && text.bytes().all(|byte| byte.is_ascii_digit())
+        };
+        if digits(&number, 8) && digits(&product, 2) {
+            return Ok(Self { number, product });
+        }
+        let message = "an account needs eight digits and a two-digit product code";
+        Err(Error::new(ErrorKind::Validation, message))
+    }
+}
+
+impl fmt::Debug for Account {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Account").finish_non_exhaustive()
+    }
+}
+
+/// Client settings.
+#[derive(Clone)]
+pub struct Config {
+    /// Which KIS to talk to.
+    pub environment: Environment,
+    /// Base URLs, preset for the environment.
+    pub endpoints: Endpoints,
+    /// App key. Even market data needs one.
+    pub credentials: Credentials,
+    /// Account for orders and balances. Market data works without one.
+    pub account: Option<Account>,
+    /// Where access tokens are kept. The default forgets them when the client
+    /// is dropped. Use one store for all clients of an app key, because the
+    /// venue limits how often tokens are issued.
+    pub tokens: Arc<dyn TokenStore>,
+    /// Requests per second for the app key, preset for the environment.
+    pub requests_per_second: u32,
+    /// Connection settings, including the local address.
+    pub http: HttpConfig,
+    /// Time limit of each call, including rate limit waits and retries.
+    pub timeout: Duration,
+}
+
+impl Config {
+    /// Creates settings without an account.
+    pub fn new(environment: Environment, credentials: Credentials) -> Self {
+        Self {
+            environment,
+            endpoints: environment.endpoints(),
+            credentials,
+            account: None,
+            tokens: Arc::new(MemoryStore::default()),
+            requests_per_second: match environment {
+                Environment::Live => 18,
+                Environment::Paper => 1,
+            },
+            http: HttpConfig::default(),
+            timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("environment", &self.environment)
+            .field("endpoints", &self.endpoints)
+            .field("requests_per_second", &self.requests_per_second)
+            .field("http", &self.http)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Function of the venue.
+#[derive(Clone, Copy)]
+pub(crate) struct Call {
+    pub(crate) path: &'static str,
+    /// Transaction identifiers. Paper trading lacks some functions.
+    pub(crate) live: &'static str,
+    pub(crate) paper: Option<&'static str>,
+}
+
+/// One part of a result.
+pub(crate) struct Page {
+    pub(crate) body: Bytes,
+    /// Whether another part follows.
+    pub(crate) more: bool,
+}
+
+pub(crate) struct Inner {
+    pub(crate) config: Config,
+    pub(crate) executor: Executor,
+    pub(crate) tokens: Tokens,
+    clock: Clock,
+    /// Rate limit of the app key.
+    requests: Arc<str>,
+}
+
+/// Korea Investment & Securities client. Clones share one connection pool.
+#[derive(Clone)]
+pub struct Kis {
+    pub(crate) inner: Arc<Inner>,
+}
+
+impl fmt::Debug for Kis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Kis")
+            .field("config", &self.inner.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Kis {
+    /// Creates a client with its own rate limits.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the TLS setup of the system cannot be used.
+    pub fn new(config: Config) -> Result<Self, Error> {
+        Self::with_limiter(config, Arc::new(Limiter::new()))
+    }
+
+    /// Creates a client that counts against shared rate limits. Use one
+    /// limiter for all clients of the same app key.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the TLS setup of the system cannot be used.
+    pub fn with_limiter(config: Config, limiter: Arc<Limiter>) -> Result<Self, Error> {
+        let venue = config.environment.venue_id();
+        let name = format!("{venue}-{}", config.credentials.fingerprint());
+        let requests: Arc<str> = format!("{name}:requests").into();
+        let issues: Arc<str> = format!("{name}:tokens").into();
+        let per_second = |limit, reserve| Rule {
+            limit,
+            window: Duration::from_secs(1),
+            reserve,
+        };
+        // Cancellations and order lookups must get through a burst of queries.
+        let limit = config.requests_per_second;
+        limiter.set_rule(
+            requests.clone(),
+            per_second(limit, limit.div_ceil(5).min(limit / 2)),
+        );
+        limiter.set_rule(issues.clone(), per_second(1, 0));
+        let executor = Executor::new(Http::new(config.http.clone())?, limiter);
+        Ok(Self {
+            inner: Arc::new(Inner {
+                tokens: Tokens::new(name, issues),
+                config,
+                executor,
+                clock: Clock::new(),
+                requests,
+            }),
+        })
+    }
+
+    pub(crate) fn now(&self) -> Timestamp {
+        self.inner.clock.now()
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        Instant::now() + self.inner.config.timeout.min(MAX_TIMEOUT)
+    }
+
+    /// Asks for something that changes nothing. `next` continues a result
+    /// whose last part had more.
+    pub(crate) async fn query(
+        &self,
+        call: Call,
+        priority: Priority,
+        query: &Query,
+        next: bool,
+    ) -> Result<Page, Error> {
+        let deadline = self.deadline();
+        let transaction = self.transaction(call)?;
+        let url = query.url(&self.inner.config.endpoints.rest, call.path);
+        let charges = [Charge::new(self.inner.requests.clone(), 1)];
+        let mut retried = false;
+        loop {
+            let token = self.token(deadline).await?;
+            let build = || {
+                let request = self.authorized(Request::get(url.clone()), transaction, &token);
+                Ok(match next {
+                    true => request.header("tr_cont", "N"),
+                    false => request,
+                })
+            };
+            let executor = &self.inner.executor;
+            let response = executor
+                .query(&charges, priority, remaining(deadline), build)
+                .await?;
+            match error::check(&response) {
+                Ok(()) => {
+                    let more = matches!(response.header("tr_cont"), Some("F" | "M"));
+                    let body = response.body;
+                    return Ok(Page { body, more });
+                }
+                Err(error) if error::concerns_token(&error) => {
+                    self.reject_token(&token);
+                    if retried {
+                        return Err(error);
+                    }
+                    retried = true;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn transaction(&self, call: Call) -> Result<&'static str, Error> {
+        let id = match self.inner.config.environment {
+            Environment::Live => Some(call.live),
+            Environment::Paper => call.paper,
+        };
+        id.ok_or_else(|| Error::unsupported("paper trading does not have this function"))
+    }
+
+    fn authorized(&self, request: Request, transaction: &str, token: &Token) -> Request {
+        let credentials = &self.inner.config.credentials;
+        request
+            .header("content-type", "application/json; charset=utf-8")
+            .header("authorization", format!("Bearer {}", token.expose()))
+            .header("appkey", credentials.key.expose_secret())
+            .header("appsecret", credentials.secret.expose_secret())
+            .header("tr_id", transaction)
+            .header("custtype", "P")
+    }
+}
+
+pub(crate) fn remaining(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}

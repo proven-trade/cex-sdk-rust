@@ -1,0 +1,76 @@
+//! Meaning of responses.
+
+use cex_core::{Error, ErrorKind};
+use cex_runtime::Response;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+/// The part that all responses share. Authentication has its own format.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Body {
+    rt_cd: Option<String>,
+    msg_cd: Option<String>,
+    msg1: Option<String>,
+    error_code: Option<String>,
+    error_description: Option<String>,
+}
+
+/// Reads a successful response.
+pub(crate) fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, Error> {
+    serde_json::from_slice(body).map_err(|error| {
+        // The error text itself can quote account data.
+        let (line, column) = (error.line(), error.column());
+        let message = format!("unexpected response at line {line}, column {column}");
+        Error::new(ErrorKind::Decode, message)
+    })
+}
+
+/// Fails unless the venue reports success. Its HTTP status is not enough.
+pub(crate) fn check(response: &Response) -> Result<(), Error> {
+    let ok = (200..300).contains(&response.status);
+    let body: Body = serde_json::from_slice(&response.body).unwrap_or_default();
+    if ok && body.rt_cd.as_deref() == Some("0") {
+        return Ok(());
+    }
+    Err(refusal(response.status, body))
+}
+
+/// Classifies a response that is known to be an error.
+pub(crate) fn from_response(response: &Response) -> Error {
+    let body = serde_json::from_slice(&response.body).unwrap_or_default();
+    refusal(response.status, body)
+}
+
+fn refusal(status: u16, body: Body) -> Error {
+    let code = body.msg_cd.or(body.error_code);
+    let code = code.map(|code| code.trim().to_owned());
+    let kind = classify(status, code.as_deref());
+    let message = body.msg1.or(body.error_description);
+    let message = message.map(|message| message.trim().to_owned());
+    let error = Error::new(kind, message.unwrap_or_else(|| format!("HTTP {status}")));
+    match code {
+        Some(code) => error.with_venue_code(code),
+        None => error,
+    }
+}
+
+/// Whether the venue refused the token rather than the request.
+pub(crate) fn concerns_token(error: &Error) -> bool {
+    matches!(error.venue_code.as_deref(), Some("EGW00121" | "EGW00123"))
+}
+
+fn classify(status: u16, code: Option<&str>) -> ErrorKind {
+    match (status, code) {
+        (_, Some("EGW00133" | "EGW00201" | "EGW00215")) | (429, _) => ErrorKind::RateLimited,
+        (_, Some("EGW00103" | "EGW00105" | "EGW00121" | "EGW00123")) => ErrorKind::Authentication,
+        (_, Some(_)) => ErrorKind::Venue,
+        (401, None) => ErrorKind::Authentication,
+        (403, None) => ErrorKind::Permission,
+        (408, None) => ErrorKind::Timeout,
+        (500.., None) => ErrorKind::Unavailable,
+        // A success status without the usual body.
+        (200..300, None) => ErrorKind::Decode,
+        _ => ErrorKind::Venue,
+    }
+}

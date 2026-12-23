@@ -6,9 +6,10 @@ use cex_core::{
 };
 use serde::Deserialize;
 
-use crate::client::{Query, Usdm};
+use crate::client::Usdm;
 use crate::error::decode;
 use crate::private::Method;
+use cex_runtime::Query;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

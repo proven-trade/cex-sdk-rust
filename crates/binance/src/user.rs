@@ -10,11 +10,12 @@ use cex_runtime::ws::{BoxFuture, Outbox, Subscribed, WsConfig, WsHandler, WsMess
 use serde::Deserialize;
 use tokio::time::sleep;
 
-use crate::client::{Query, Usdm};
+use crate::client::Usdm;
 use crate::error::decode;
 use crate::private::Method;
 use crate::stream::read;
 use crate::trade::{OrderWire, SideWire};
+use cex_runtime::Query;
 
 const LISTEN_KEY: &str = "/fapi/v1/listenKey";
 /// Listen keys expire after 60 minutes unless they are extended.

@@ -182,6 +182,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cex-kis"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "cex-runtime",
+ "cex-testkit",
+ "fastrand",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "cex-runtime"
 version = "0.0.0"
 dependencies = [

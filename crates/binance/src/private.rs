@@ -9,9 +9,10 @@ use secrecy::ExposeSecret;
 use serde::Deserialize;
 use tokio::time::{Instant, timeout};
 
-use crate::client::{Credentials, Query, Usdm};
+use crate::client::{Credentials, Usdm};
 use crate::error::{self, decode};
 use crate::sign::sign;
+use cex_runtime::Query;
 
 const RECV_WINDOW_MS: u32 = 5_000;
 /// How often the clock is synchronized while requests are being signed.

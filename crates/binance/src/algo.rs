@@ -8,12 +8,13 @@ use cex_runtime::Priority;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
-use crate::client::{Query, Usdm};
+use crate::client::Usdm;
 use crate::error::decode;
 use crate::private::{Failure, Method};
 use crate::trade::{
     PositionSide, check_client_id, check_rules, new_client_id, position_parameter, side_code,
 };
+use cex_runtime::Query;
 
 const ALGO_ORDER: &str = "/fapi/v1/algoOrder";
 
