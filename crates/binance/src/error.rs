@@ -5,6 +5,8 @@ use cex_runtime::Response;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::private::Failure;
+
 #[derive(Deserialize)]
 struct Body {
     code: i64,
@@ -35,6 +37,25 @@ pub(crate) fn from_response(response: &Response) -> Error {
         .and_then(|value| value.trim().parse().ok())
         .map(std::time::Duration::from_secs);
     error
+}
+
+/// Decides whether an error response to an order proves that nothing happened.
+pub(crate) fn refusal(response: &Response) -> Failure {
+    let error = from_response(response);
+    let definite = match (response.status, error.venue_code.as_deref()) {
+        // Without Binance's own format, something in between has answered.
+        (_, None) => false,
+        // The venue lost track of the request itself.
+        (_, Some("-1000" | "-1001" | "-1006" | "-1007")) | (408, _) => false,
+        (_, Some("-1008")) => true,
+        (500.., _) => error.message == "Service Unavailable.",
+        _ => true,
+    };
+    if definite {
+        Failure::Rejected(error)
+    } else {
+        Failure::Unknown(error)
+    }
 }
 
 fn classify(status: u16, code: Option<i64>) -> ErrorKind {

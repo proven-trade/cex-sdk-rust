@@ -1,5 +1,7 @@
 //! Products and public market data.
 
+use std::sync::PoisonError;
+
 use cex_core::{
     Candle, CandleRequest, Error, ErrorKind, InstrumentCatalog, InstrumentId, Interval, Level,
     MarketData, Money, OrderBook, PerpInstrument, Price, Qty, SessionState, Side, Ticker,
@@ -125,7 +127,30 @@ impl Usdm {
         }
         let mut symbols = info.symbols;
         symbols.retain(Symbol::is_perpetual);
+        let settlement = symbols
+            .iter()
+            .map(|symbol| (symbol.symbol.clone(), symbol.margin_asset.clone()))
+            .collect();
+        *self
+            .inner
+            .settlement
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = settlement;
         Ok(symbols)
+    }
+
+    /// Returns the asset that margin for a symbol is paid in.
+    pub(crate) async fn settlement_asset(&self, symbol: &str) -> Result<String, Error> {
+        let known = || {
+            let settlement = self.inner.settlement.read();
+            let settlement = settlement.unwrap_or_else(PoisonError::into_inner);
+            settlement.get(symbol).cloned()
+        };
+        if let Some(asset) = known() {
+            return Ok(asset);
+        }
+        self.exchange_info().await?;
+        known().ok_or_else(|| not_listed(symbol))
     }
 
     /// Returns `None` when the venue published no usable order rules.
@@ -214,12 +239,12 @@ impl MarketData for Usdm {
     async fn order_book(&self, id: &InstrumentId, depth: usize) -> Result<OrderBook, Error> {
         require_positive(depth)?;
         let (limit, weight) = match depth {
-            ..=5 => (5, 2),
-            ..=10 => (10, 2),
-            ..=20 => (20, 2),
-            ..=50 => (50, 2),
-            ..=100 => (100, 5),
-            ..=500 => (500, 10),
+            0..=5 => (5, 2),
+            6..=10 => (10, 2),
+            11..=20 => (20, 2),
+            21..=50 => (50, 2),
+            51..=100 => (100, 5),
+            101..=500 => (500, 10),
             _ => (1000, 20),
         };
         let query = Query::new()
@@ -274,9 +299,9 @@ impl MarketData for Usdm {
         };
         let limit = request.limit.min(1500);
         let weight = match limit {
-            ..100 => 1,
-            ..500 => 2,
-            ..=1000 => 5,
+            0..100 => 1,
+            100..500 => 2,
+            500..=1000 => 5,
             _ => 10,
         };
         let mut query = Query::new()

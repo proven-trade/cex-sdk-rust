@@ -1,7 +1,8 @@
 //! Connection to the venue.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use cex_core::{Error, ErrorKind, InstrumentId, PerpInstrument, Timestamp, Venue, VenueId};
@@ -11,6 +12,8 @@ use cex_runtime::{
 use secrecy::SecretString;
 
 use crate::error;
+use crate::private::SyncState;
+use crate::trade::UsdmOptions;
 
 const MINUTE: Duration = Duration::from_secs(60);
 const TEN_SECONDS: Duration = Duration::from_secs(10);
@@ -129,10 +132,10 @@ impl Config {
 /// Names of the rate limits that apply to a client.
 pub(crate) struct Limits {
     /// Request weight, counted per IP address.
-    weight: Arc<str>,
+    pub(crate) weight: Arc<str>,
     /// Orders, counted per account.
-    orders_10s: Arc<str>,
-    orders_1m: Arc<str>,
+    pub(crate) orders_10s: Arc<str>,
+    pub(crate) orders_1m: Arc<str>,
 }
 
 pub(crate) struct Inner {
@@ -141,6 +144,9 @@ pub(crate) struct Inner {
     pub(crate) executor: Executor,
     pub(crate) limits: Limits,
     pub(crate) clock: Clock,
+    pub(crate) sync: SyncState,
+    /// Settlement asset by symbol, learned from the product list.
+    pub(crate) settlement: RwLock<HashMap<String, String>>,
 }
 
 /// Binance USDⓈ-M futures client. Clones share one connection pool.
@@ -196,6 +202,8 @@ impl Usdm {
                 executor,
                 limits,
                 clock: Clock::new(),
+                sync: SyncState::default(),
+                settlement: RwLock::default(),
             }),
         };
         client.set_weight_limit(2400);
@@ -282,7 +290,7 @@ impl Usdm {
 
 impl Venue for Usdm {
     type Instrument = PerpInstrument;
-    type OrderOptions = ();
+    type OrderOptions = UsdmOptions;
 
     fn id(&self) -> VenueId {
         self.inner.venue.clone()
@@ -313,6 +321,10 @@ impl Query {
             }
         }
         self
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
     }
 
     pub(crate) fn url(&self, base: &str, path: &str) -> String {
