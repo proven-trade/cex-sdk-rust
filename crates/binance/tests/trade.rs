@@ -7,30 +7,16 @@ mod exchange;
 use cex_binance::{Config, Environment, PositionSide, Usdm, UsdmOptions};
 use cex_core::{
     AccountRead, Amendment, ClientOrderId, ErrorKind, Lookup, MarginMode, MatchBasis, OrderAmend,
-    OrderEntry, OrderKind, OrderQuery, OrderRequest, OrderStatus, PerpInstrument, PerpSettings,
-    PositionEffect, PositionRead, Side, SubmitOutcome, TimeInForce, Timestamp,
+    OrderEntry, OrderKind, OrderQuery, OrderRequest, OrderStatus, PerpSettings, PositionEffect,
+    PositionRead, Side, SubmitOutcome, TimeInForce, Timestamp,
 };
 use cex_testkit::conformance;
 use cex_testkit::mock::{MockServer, Reply};
-use common::{TIME, btc, client, client_at, fixed};
+use common::{TIME, btc, client, client_at, fixed, instrument};
 use exchange::{Exchange, Fault};
 
 type Request = OrderRequest<UsdmOptions>;
 type Change = fn(&mut Request);
-
-fn instrument() -> PerpInstrument {
-    PerpInstrument {
-        id: btc(),
-        base: "BTC".into(),
-        quote: "USDT".into(),
-        settle: "USDT".into(),
-        tick: "0.10".parse().unwrap(),
-        step: "0.001".parse().unwrap(),
-        min_qty: "0.001".parse().unwrap(),
-        min_notional: Some("50".parse().unwrap()),
-        updated_at: Timestamp(0),
-    }
-}
 
 fn buy() -> Request {
     let (price, qty) = ("50000.1".parse().unwrap(), "0.010".parse().unwrap());
@@ -486,4 +472,26 @@ async fn hides_secrets() {
         "{shown}"
     );
     assert!(!shown.contains("signature"), "{shown}");
+}
+
+/// Otherwise small positions could not be closed with limit orders.
+#[tokio::test]
+async fn small_orders_may_only_reduce() {
+    let exchange = Exchange::start().await;
+    let client = client(&exchange.server);
+    let (price, qty) = ("40000".parse().unwrap(), "0.001".parse().unwrap());
+    let request = |effect| Request::limit(Side::Sell, effect, price, qty);
+    let opening = client.prepare(&instrument(), request(PositionEffect::Open));
+    assert_eq!(opening.unwrap_err().kind, ErrorKind::Validation);
+    let ack = accepted(
+        client
+            .place(&instrument(), request(PositionEffect::Reduce))
+            .await,
+    );
+    let order = client.order(&ack.order).await.unwrap();
+    let change = Amendment {
+        price: "39000".parse().unwrap(),
+        qty,
+    };
+    accepted(client.amend(&instrument(), &order, change).await);
 }

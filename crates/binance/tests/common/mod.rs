@@ -2,7 +2,7 @@
 #![allow(dead_code, reason = "not every test file uses everything")]
 
 use cex_binance::{Config, Credentials, Endpoints, Environment, Usdm};
-use cex_core::InstrumentId;
+use cex_core::{InstrumentId, PerpInstrument, Timestamp};
 use cex_testkit::mock::{MockServer, Reply};
 
 pub const TIME: &str = r#"{"serverTime":1700000000000}"#;
@@ -36,4 +36,18 @@ pub async fn fixed(status: u16, body: &'static str) -> MockServer {
         _ => Reply::new(status, body),
     })
     .await
+}
+
+pub fn instrument() -> PerpInstrument {
+    PerpInstrument {
+        id: btc(),
+        base: "BTC".into(),
+        quote: "USDT".into(),
+        settle: "USDT".into(),
+        tick: "0.10".parse().unwrap(),
+        step: "0.001".parse().unwrap(),
+        min_qty: "0.001".parse().unwrap(),
+        min_notional: Some("50".parse().unwrap()),
+        updated_at: Timestamp(0),
+    }
 }

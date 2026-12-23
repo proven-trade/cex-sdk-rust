@@ -156,6 +156,21 @@ pub(crate) fn check_client_id(id: &ClientOrderId) -> Result<(), Error> {
     Err(Error::new(ErrorKind::Validation, message))
 }
 
+/// Checks the order rules of an instrument. The minimum value does not apply to
+/// orders that reduce a position.
+pub(crate) fn check_rules(
+    instrument: &PerpInstrument,
+    kind: &OrderKind,
+    qty: Qty,
+    effect: PositionEffect,
+    now: Timestamp,
+) -> Result<(), ValidationError> {
+    match instrument.check(kind, qty, now) {
+        Err(ValidationError::MinNotional { .. }) if effect == PositionEffect::Reduce => Ok(()),
+        result => result,
+    }
+}
+
 /// Chooses Binance's code for how long an order stays in force.
 fn time_code(request: &OrderRequest<UsdmOptions>) -> Result<Option<&'static str>, Error> {
     let post_only = request.options.post_only;
@@ -309,7 +324,9 @@ impl Usdm {
                 "Binance would cancel the order, because this quantity is already filled",
             ));
         }
-        instrument.check(&OrderKind::Limit(change.price), change.qty, self.now())?;
+        let kind = OrderKind::Limit(change.price);
+        let effect = order.effect.unwrap_or(PositionEffect::Open);
+        check_rules(instrument, &kind, change.qty, effect, self.now())?;
         Ok(self
             .by_number(&order.reference)?
             .with("side", side_code(order.side))
@@ -350,7 +367,7 @@ impl OrderEntry for Usdm {
         request: OrderRequest<UsdmOptions>,
     ) -> Result<PreparedOrder<UsdmOptions>, Error> {
         let now = self.now();
-        instrument.check(&request.kind, request.qty, now)?;
+        check_rules(instrument, &request.kind, request.qty, request.effect, now)?;
         let client_order_id = match &request.options.client_order_id {
             Some(id) => id.clone(),
             None => new_client_id(),
