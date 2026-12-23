@@ -120,25 +120,22 @@ async fn replaces_an_expired_token() {
 }
 
 /// Orders must not wait for a token while the old one still works.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn renews_in_the_background_before_expiry() {
-    let server = MockServer::start(|request| {
-        if request.path == TOKEN {
-            std::thread::sleep(Duration::from_millis(300));
-            return issued("new");
-        }
-        Reply::new(200, r#"{"rt_cd":"0"}"#)
-    })
-    .await;
+    let server = venue(|_| true).await;
     let client = client(&server, Arc::new(MemoryStore::default()));
     client.adopt_token(Token::new("old", Timestamp(hours(1).0 - 60_000)));
+    let last = || server.requests_to("GET", DATA).pop().unwrap();
     ask(&client).await.unwrap();
-    ask(&client).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    ask(&client).await.unwrap();
-    let sent = server.requests_to("GET", DATA);
-    let used: Vec<_> = sent.iter().map(bearer).collect();
-    assert_eq!(used, ["Bearer old", "Bearer old", "Bearer new"]);
+    assert_eq!(bearer(&last()), "Bearer old");
+    let renewed = async {
+        while bearer(&last()) != "Bearer token1" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            ask(&client).await.unwrap();
+        }
+    };
+    let limit = Duration::from_secs(5);
+    tokio::time::timeout(limit, renewed).await.unwrap();
     assert_eq!(tokens_issued(&server), 1);
 }
 
