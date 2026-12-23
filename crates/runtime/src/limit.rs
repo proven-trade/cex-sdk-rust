@@ -31,6 +31,11 @@ impl Charge {
     pub const fn new(key: &'static str, units: u32) -> Self {
         Self { key, units }
     }
+
+    /// Returns the name of the limit.
+    pub const fn key(&self) -> &'static str {
+        self.key
+    }
 }
 
 /// How far into the reserve a request may go.
