@@ -4,7 +4,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use cex_core::{Error, ErrorKind};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, Url};
@@ -20,6 +20,8 @@ pub struct HttpConfig {
     pub local_ip: Option<IpAddr>,
     /// Time limit for establishing a connection.
     pub connect_timeout: Duration,
+    /// Largest accepted response body.
+    pub max_body_bytes: usize,
 }
 
 impl Default for HttpConfig {
@@ -27,6 +29,7 @@ impl Default for HttpConfig {
         Self {
             local_ip: None,
             connect_timeout: Duration::from_secs(5),
+            max_body_bytes: 32 * 1024 * 1024,
         }
     }
 }
@@ -161,6 +164,7 @@ impl SendFailure {
 #[derive(Clone, Debug)]
 pub struct Http {
     client: reqwest::Client,
+    max_body_bytes: usize,
 }
 
 impl Http {
@@ -180,7 +184,10 @@ impl Http {
             .pool_idle_timeout(IDLE_TIMEOUT)
             .build()
             .map_err(|error| Error::new(ErrorKind::Network, root_cause(&error)))?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            max_body_bytes: config.max_body_bytes,
+        })
     }
 
     /// Sends a request once and reads the whole response.
@@ -190,21 +197,49 @@ impl Http {
     /// Any HTTP status is a success here. Failures say whether the request may
     /// have reached the venue.
     pub async fn send(&self, request: Request, timeout: Duration) -> Result<Response, SendFailure> {
+        self.send_observed(request, timeout, |_| {}).await
+    }
+
+    /// Like [`Http::send`], but shows the response before its body is read, so
+    /// that headers count even if the body never arrives.
+    pub(crate) async fn send_observed(
+        &self,
+        request: Request,
+        timeout: Duration,
+        on_head: impl FnOnce(&Response),
+    ) -> Result<Response, SendFailure> {
         let request = request
             .into_reqwest(timeout)
             .map_err(SendFailure::NotSent)?;
-        let response = self.client.execute(request).await.map_err(classify)?;
-        let status = response.status().as_u16();
-        let headers = response.headers().clone();
-        let body = response
-            .bytes()
+        let mut incoming = self.client.execute(request).await.map_err(classify)?;
+        let mut response = Response {
+            status: incoming.status().as_u16(),
+            body: Bytes::new(),
+            headers: incoming.headers().clone(),
+        };
+        on_head(&response);
+        let too_large = || {
+            let message = "the response is larger than the configured maximum";
+            SendFailure::Unknown(Error::new(ErrorKind::Decode, message))
+        };
+        let max = self.max_body_bytes;
+        let announced = incoming.content_length().unwrap_or(0);
+        if usize::try_from(announced).map_or(true, |length| length > max) {
+            return Err(too_large());
+        }
+        let mut body = BytesMut::new();
+        while let Some(chunk) = incoming
+            .chunk()
             .await
-            .map_err(|error| SendFailure::Unknown(describe(&error)))?;
-        Ok(Response {
-            status,
-            body,
-            headers,
-        })
+            .map_err(|error| SendFailure::Unknown(describe(&error)))?
+        {
+            if chunk.len() > max - body.len() {
+                return Err(too_large());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        response.body = body.freeze();
+        Ok(response)
     }
 }
 

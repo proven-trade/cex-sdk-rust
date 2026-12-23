@@ -108,17 +108,16 @@ impl Executor {
             .map_err(Attempt::Refused)?;
         let request = build().map_err(Attempt::Refused)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let response = self
-            .http
-            .send(request, remaining)
+        self.http
+            .send_observed(request, remaining, |head| {
+                if let Some(pause) = requested_pause(head) {
+                    for charge in charges {
+                        self.limiter.block(charge.key(), pause);
+                    }
+                }
+            })
             .await
-            .map_err(Attempt::Failed)?;
-        if let Some(pause) = requested_pause(&response) {
-            for charge in charges {
-                self.limiter.block(charge.key(), pause);
-            }
-        }
-        Ok(response)
+            .map_err(Attempt::Failed)
     }
 }
 

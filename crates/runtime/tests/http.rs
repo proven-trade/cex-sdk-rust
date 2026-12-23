@@ -311,3 +311,34 @@ async fn an_unlimited_timeout_is_accepted() {
     let response = executor.query(CHARGE, Duration::MAX, build).await.unwrap();
     assert_eq!(response.status, 200);
 }
+
+#[tokio::test]
+async fn oversized_responses_are_abandoned() {
+    let announced = Reply::Send("HTTP/1.1 200 OK\r\ncontent-length: 9999999999\r\n\r\n");
+    let chunked = Reply::Send(
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n",
+    );
+    for reply in [announced, chunked] {
+        let server = Server::start(vec![reply]).await;
+        let config = HttpConfig {
+            max_body_bytes: 5,
+            ..HttpConfig::default()
+        };
+        let http = Http::new(config).unwrap();
+        let error = unknown(http.send(Request::get(server.url()), SECOND).await);
+        assert_eq!(error.kind, ErrorKind::Decode);
+    }
+}
+
+#[tokio::test]
+async fn a_rate_limit_counts_even_if_its_body_is_cut_short() {
+    let limited = Reply::Send(
+        "HTTP/1.1 429 Too Many Requests\r\nretry-after: 30\r\ncontent-length: 50\r\n\r\n",
+    );
+    let server = Server::start(vec![limited]).await;
+    let (executor, _) = executor();
+    unknown(order(&executor, &server.url()).await);
+    let error = not_sent(order(&executor, &server.url()).await);
+    assert_eq!(error.kind, ErrorKind::RateLimited);
+    assert_eq!(server.requests(), 1);
+}
