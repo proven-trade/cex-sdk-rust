@@ -13,6 +13,7 @@ cex-core.workspace = true
 futures-util.workspace = true
 rust_decimal.workspace = true
 tokio = { workspace = true, features = ["io-util", "net"] }
+tokio-tungstenite.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

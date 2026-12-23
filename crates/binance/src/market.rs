@@ -66,11 +66,13 @@ impl From<LevelWire> for Level {
 }
 
 #[derive(Deserialize)]
-struct Depth {
+pub(crate) struct Depth {
+    #[serde(rename = "lastUpdateId")]
+    pub(crate) last_update_id: i64,
     #[serde(rename = "T")]
-    time: Option<i64>,
-    bids: Vec<LevelWire>,
-    asks: Vec<LevelWire>,
+    pub(crate) time: Option<i64>,
+    pub(crate) bids: Vec<LevelWire>,
+    pub(crate) asks: Vec<LevelWire>,
 }
 
 #[derive(Deserialize)]
@@ -137,6 +139,17 @@ impl Usdm {
             .write()
             .unwrap_or_else(PoisonError::into_inner) = settlement;
         Ok(symbols)
+    }
+
+    /// Fetches an order book. The weight depends on the limit.
+    pub(crate) async fn depth(
+        &self,
+        symbol: &str,
+        limit: u32,
+        weight: u32,
+    ) -> Result<Depth, Error> {
+        let query = Query::new().with("symbol", symbol).with("limit", limit);
+        decode(&self.get("/fapi/v1/depth", query, weight).await?)
     }
 
     /// Returns the asset that margin for a symbol is paid in.
@@ -247,11 +260,7 @@ impl MarketData for Usdm {
             101..=500 => (500, 10),
             _ => (1000, 20),
         };
-        let query = Query::new()
-            .with("symbol", self.symbol(id)?)
-            .with("limit", limit);
-        let body = self.get("/fapi/v1/depth", query, weight).await?;
-        let book: Depth = decode(&body)?;
+        let book = self.depth(self.symbol(id)?, limit, weight).await?;
         let top = |levels: Vec<LevelWire>| levels.into_iter().take(depth).map(Level::from);
         Ok(OrderBook {
             instrument: id.clone(),

@@ -8,6 +8,7 @@ mod error;
 mod market;
 mod private;
 mod sign;
+mod stream;
 mod trade;
 
 pub use client::{Config, Credentials, Endpoints, Environment, Usdm};

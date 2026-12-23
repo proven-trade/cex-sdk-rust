@@ -42,7 +42,7 @@ impl Environment {
             Self::Live => ("https://fapi.binance.com", "wss://fstream.binance.com"),
             Self::Testnet => (
                 "https://demo-fapi.binance.com",
-                "wss://fstream.binancefuture.com",
+                "wss://demo-fstream.binance.com",
             ),
         };
         Endpoints {

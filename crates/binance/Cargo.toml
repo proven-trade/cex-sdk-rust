@@ -8,9 +8,11 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+cex-book.workspace = true
 cex-core.workspace = true
 cex-runtime.workspace = true
 fastrand.workspace = true
+futures-util.workspace = true
 hmac.workspace = true
 secrecy.workspace = true
 serde.workspace = true

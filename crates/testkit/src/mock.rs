@@ -1,10 +1,21 @@
-//! Scriptable HTTP server standing in for a venue.
+//! Scriptable HTTP and WebSocket server standing in for a venue.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
+use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::Role;
+
+/// How long the server waits for a client before a test fails.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 /// A request as the server received it.
 #[derive(Clone, Debug)]
@@ -76,15 +87,50 @@ impl Reply {
 type Handler = dyn Fn(&MockRequest) -> Reply + Send + Sync;
 type Log = Arc<Mutex<Vec<MockRequest>>>;
 
-/// HTTP server on a random local port.
+/// WebSocket connection of a client. Dropping it disconnects the client.
+#[derive(Debug)]
+pub struct MockSocket {
+    /// The request that opened the connection.
+    pub request: MockRequest,
+    socket: WebSocketStream<TcpStream>,
+}
+
+impl MockSocket {
+    /// Sends a text message.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the client has disconnected.
+    pub async fn send(&mut self, text: impl Into<String>) {
+        let message = Message::text(text.into());
+        self.socket
+            .send(message)
+            .await
+            .expect("the client must be connected");
+    }
+
+    /// Returns the next text message, or `None` once the client disconnects.
+    pub async fn receive(&mut self) -> Option<String> {
+        while let Some(Ok(message)) = self.socket.next().await {
+            if let Message::Text(text) = message {
+                return Some(text.to_string());
+            }
+        }
+        None
+    }
+}
+
+/// HTTP and WebSocket server on a random local port.
 #[derive(Debug)]
 pub struct MockServer {
     address: SocketAddr,
     log: Log,
+    sockets: tokio::sync::Mutex<mpsc::UnboundedReceiver<MockSocket>>,
 }
 
 impl MockServer {
-    /// Starts a server that answers with `handler`.
+    /// Starts a server that answers with `handler`. WebSocket requests do not
+    /// reach it, see [`MockServer::accept`].
     ///
     /// # Panics
     ///
@@ -97,12 +143,35 @@ impl MockServer {
         let log = Log::default();
         let handler: Arc<Handler> = Arc::new(handler);
         let requests = log.clone();
+        let (opened, sockets) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(serve(stream, handler.clone(), requests.clone()));
+                tokio::spawn(serve(
+                    stream,
+                    handler.clone(),
+                    requests.clone(),
+                    opened.clone(),
+                ));
             }
         });
-        Self { address, log }
+        Self {
+            address,
+            log,
+            sockets: tokio::sync::Mutex::new(sockets),
+        }
+    }
+
+    /// Returns the next WebSocket connection.
+    ///
+    /// # Panics
+    ///
+    /// Panics when no client connects within a few seconds.
+    pub async fn accept(&self) -> MockSocket {
+        let mut sockets = self.sockets.lock().await;
+        timeout(PATIENCE, sockets.recv())
+            .await
+            .expect("a client must open a WebSocket")
+            .expect("the server must be running")
     }
 
     /// Returns the base URL without a trailing slash.
@@ -126,11 +195,29 @@ impl MockServer {
     }
 }
 
-async fn serve(mut stream: TcpStream, handler: Arc<Handler>, log: Log) {
+async fn serve(
+    mut stream: TcpStream,
+    handler: Arc<Handler>,
+    log: Log,
+    opened: mpsc::UnboundedSender<MockSocket>,
+) {
     while let Some(request) = read(&mut stream).await {
         log.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(request.clone());
+        if let Some(key) = request.header("sec-websocket-key") {
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\
+                 connection: upgrade\r\nsec-websocket-accept: {}\r\n\r\n",
+                derive_accept_key(key.as_bytes())
+            );
+            if stream.write_all(response.as_bytes()).await.is_ok() {
+                let socket = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+                // An error means that the test has ended.
+                let _ = opened.send(MockSocket { request, socket });
+            }
+            return;
+        }
         let Reply::Send {
             status,
             headers,
