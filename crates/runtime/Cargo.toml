@@ -1,0 +1,24 @@
+[package]
+name = "cex-runtime"
+description = "HTTP, WebSocket and rate limiting shared by venue adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes.workspace = true
+cex-core.workspace = true
+fastrand.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
+reqwest.workspace = true
+tokio = { workspace = true, features = ["net"] }
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "test-util"] }
+
+[lints]
+workspace = true
