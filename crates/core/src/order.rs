@@ -166,7 +166,7 @@ pub struct Order {
 }
 
 /// New values for an open limit order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Amendment {
     /// New limit price.
     pub price: Price,

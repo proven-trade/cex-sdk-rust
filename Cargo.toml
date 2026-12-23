@@ -11,7 +11,6 @@ repository = "https://github.com/proven-trade/cex-sdk-rust"
 
 [workspace.dependencies]
 cex-core = { path = "crates/core" }
-cex-testkit = { path = "crates/testkit" }
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 proptest = "1.12"

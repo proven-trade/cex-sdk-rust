@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ClientOrderId, Error, InstrumentId, Order, OrderKind, OrderRef, OrderRequest, Qty, Side,
-    TimeInForce, Timestamp,
+    Amendment, ClientOrderId, Error, InstrumentId, Order, OrderKind, OrderRef, OrderRequest, Qty,
+    Side, TimeInForce, Timestamp,
 };
 
 /// Result of sending an order, amendment or cancellation.
@@ -58,8 +58,13 @@ pub enum TicketAction {
         /// The venue's own order type code.
         venue_kind: Option<String>,
     },
-    /// Change this order.
-    Amend(OrderRef),
+    /// Change an order.
+    Amend {
+        /// The order as it was before the change.
+        order: OrderRef,
+        /// Requested values.
+        change: Amendment,
+    },
     /// Cancel this order.
     Cancel(OrderRef),
 }
@@ -134,8 +139,10 @@ pub enum MatchBasis {
 
 /// Result of looking for the order behind a ticket.
 ///
-/// For amendments and cancellations this is the original order's current
-/// state.
+/// For a cancellation this is the original order's current state. For an
+/// amendment it is the order that is live now: where amending issues a new
+/// order number, adapters must follow it and never report only that the
+/// original ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Lookup {
     /// One order matched.

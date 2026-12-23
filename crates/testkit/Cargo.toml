@@ -1,0 +1,21 @@
+[package]
+name = "cex-testkit"
+description = "In-memory venues and the conformance suite for adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+cex-core.workspace = true
+futures-util.workspace = true
+rust_decimal.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+trybuild.workspace = true
+
+[lints]
+workspace = true

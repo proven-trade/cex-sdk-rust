@@ -1,0 +1,18 @@
+error[E0277]: the trait bound `FakeVenue<EquityProfile>: PerpSettings` is not satisfied
+ --> tests/ui/equity_has_no_leverage.rs:8:20
+  |
+8 |     needs_leverage(&FakeEquity::new());
+  |     -------------- ^^^^^^^^^^^^^^^^^^ the trait `PerpSettings` is not implemented for `FakeVenue<EquityProfile>`
+  |     |
+  |     required by a bound introduced by this call
+  |
+help: the trait `PerpSettings` is implemented for `FakeVenue<PerpProfile>`
+ --> src/fake.rs
+  |
+  | impl PerpSettings for FakePerp {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `needs_leverage`
+ --> tests/ui/equity_has_no_leverage.rs:4:22
+  |
+4 | fn needs_leverage<V: PerpSettings>(_venue: &V) {}
+  |                      ^^^^^^^^^^^^ required by this bound in `needs_leverage`
