@@ -10,7 +10,7 @@
 
 1. **안정성**: SDK가 주문을 중복 전송하지 않고, 결과를 모르면 모른다고 알린다.
 2. **성능**: SDK가 사용하는 쪽의 병목이 되지 않는다.
-3. **추상화**: 전략 코드는 거래 기관이 바뀌어도 그대로 쓰고, 기관별 차이는 숨기지 않고 타입으로 드러낸다.
+3. **추상화**: 호출하는 코드는 거래 기관이 바뀌어도 그대로 쓰고, 기관별 차이는 숨기지 않고 타입으로 드러낸다.
 
 기존 Go `cex-sdk`는 빠르게 만들면서 거래소마다 비슷한 코드가 반복됐고(로컬 오더북 구현만 15개), 공통 모델이 `Base/Quote` 현물에 묶여 주식을 담을 수 없다.
 
@@ -87,7 +87,7 @@ pub trait MarketData:        Venue { /* 현재가, 호가, 체결, 캔들 조회
 pub trait MarketStream:      Venue { /* 호가·체결 실시간 구독 */ }
 pub trait AccountRead:       Venue { /* 잔고, 매수 가능 금액 */ }
 pub trait PositionRead:      Venue { /* 보유 수량 또는 선물 포지션 */ }
-pub trait OrderEntry:        Venue { /* place, cancel, reconcile */ }
+pub trait OrderEntry:        Venue { /* place, cancel, lookup */ }
 pub trait OrderAmend:        OrderEntry { /* 정정 */ }
 pub trait OrderQuery:        Venue { /* 단건, 미체결, 체결 내역 */ }
 pub trait OrderEvents:       Venue { /* 내 주문·체결 실시간 이벤트 */ }
