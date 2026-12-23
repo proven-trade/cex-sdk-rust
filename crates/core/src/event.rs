@@ -1,0 +1,51 @@
+//! Real-time events.
+
+use std::pin::Pin;
+
+use futures_core::Stream;
+
+use crate::{Error, Fill, Order, OrderBook, Trade};
+
+/// Boxed event stream.
+///
+/// Reconnecting is the adapter's job and shows up as a gap event. An `Err`
+/// item is final: the stream ends after it.
+pub type EventStream<T> = Pin<Box<dyn Stream<Item = Result<T, Error>> + Send>>;
+
+/// Why events may be missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum GapReason {
+    /// The connection dropped and was re-established.
+    Reconnected,
+    /// The consumer was too slow and events were discarded.
+    Lagged,
+    /// A sequence number was skipped.
+    Sequence,
+    /// A message arrived that could not be read.
+    Undecodable,
+}
+
+/// Public market event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MarketEvent {
+    /// Current order book. Intermediate books may be merged.
+    Book(OrderBook),
+    /// Public trade.
+    Trade(Trade),
+    /// Events may be missing before this point.
+    Gap(GapReason),
+}
+
+/// Event about the caller's own orders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OrderEvent {
+    /// An order was created or changed.
+    Update(Order),
+    /// An order traded.
+    Fill(Fill),
+    /// Events may be missing before this point. Query orders to catch up.
+    Gap(GapReason),
+}

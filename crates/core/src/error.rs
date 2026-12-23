@@ -114,7 +114,7 @@ pub struct Error {
     pub retry_after: Option<Duration>,
     /// The broken rule, for [`ErrorKind::Validation`].
     #[source]
-    pub validation: Option<ValidationError>,
+    pub validation: Option<Box<ValidationError>>,
 }
 
 impl Error {
@@ -145,7 +145,7 @@ impl Error {
 impl From<ValidationError> for Error {
     fn from(error: ValidationError) -> Self {
         Self {
-            validation: Some(error.clone()),
+            validation: Some(Box::new(error.clone())),
             ..Self::new(ErrorKind::Validation, error.to_string())
         }
     }

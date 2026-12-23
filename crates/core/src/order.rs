@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Price, Qty};
+use crate::{ClientOrderId, InstrumentId, OrderId, Price, Qty, Timestamp};
 
 /// Direction of an order or trade.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -97,4 +97,98 @@ impl<O: Default> OrderRequest<O> {
             options: O::default(),
         }
     }
+}
+
+/// Everything needed to find an accepted order again.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OrderRef {
+    /// Instrument.
+    pub instrument: InstrumentId,
+    /// Venue order number.
+    pub order_id: OrderId,
+    /// Extra routing value some venues require to cancel, such as the branch
+    /// number of a Korean broker.
+    pub routing: Option<String>,
+}
+
+/// Life cycle state of an order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OrderStatus {
+    /// Sent, not yet accepted.
+    Pending,
+    /// Accepted without fills.
+    Accepted,
+    /// Partly filled and still open.
+    PartiallyFilled,
+    /// Completely filled.
+    Filled,
+    /// Canceled. Earlier fills still count.
+    Canceled,
+    /// Rejected by the venue.
+    Rejected,
+    /// Ended by its time in force.
+    Expired,
+    /// The venue reported a state the SDK does not know.
+    Unknown,
+}
+
+impl OrderStatus {
+    /// Reports whether the order can no longer change.
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Filled | Self::Canceled | Self::Rejected | Self::Expired
+        )
+    }
+}
+
+/// Current state of an order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Order {
+    /// Reference for later requests.
+    pub reference: OrderRef,
+    /// Client-chosen identifier, if any.
+    pub client_order_id: Option<ClientOrderId>,
+    /// Buy or sell.
+    pub side: Side,
+    /// Limit or market.
+    pub kind: OrderKind,
+    /// Total ordered quantity.
+    pub qty: Qty,
+    /// Quantity filled so far.
+    pub filled: Qty,
+    /// Average fill price.
+    pub average_price: Option<Price>,
+    /// Life cycle state.
+    pub status: OrderStatus,
+    /// Acceptance time.
+    pub created_at: Option<Timestamp>,
+}
+
+/// New values for an open limit order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Amendment {
+    /// New limit price.
+    pub price: Price,
+    /// New total quantity, including what is already filled.
+    pub qty: Qty,
+}
+
+/// One execution of the caller's order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fill {
+    /// Order that traded.
+    pub order: OrderRef,
+    /// Venue execution number, if published. Use it to drop duplicates.
+    pub id: Option<String>,
+    /// Buy or sell.
+    pub side: Side,
+    /// Execution price.
+    pub price: Price,
+    /// Executed quantity.
+    pub qty: Qty,
+    /// Total filled quantity of the order after this execution, if published.
+    pub cumulative: Option<Qty>,
+    /// Execution time.
+    pub time: Timestamp,
 }
