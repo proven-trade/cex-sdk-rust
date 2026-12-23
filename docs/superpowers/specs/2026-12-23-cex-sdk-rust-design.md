@@ -20,6 +20,7 @@
 
 - 별도 레포 [`cex-sdk-rust`](https://github.com/proven-trade/cex-sdk-rust), Rust. **[결정]**
 - 기능별 인터페이스(trait) 조합. **[결정]**
+- 라이선스는 Apache-2.0. 모든 crate의 `Cargo.toml`에 `license = "Apache-2.0"`를 표기한다. **[결정]**
 - Binance USDⓈ-M 선물과 한국투자증권(KIS) 국내주식. **[결정]**
 - 같은 전략 함수 하나가 두 기관에서 컴파일되고 동작한다.
 - KIS는 모의투자, Binance는 테스트넷에서 주문 전체 흐름을 검증한다.
