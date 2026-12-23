@@ -1,11 +1,13 @@
 //! Rolling-window rate limits.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::pin::pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use cex_core::{Error, ErrorKind};
-use tokio::time::Instant;
+use tokio::sync::Notify;
+use tokio::time::{Instant, sleep_until};
 
 /// Longest accepted block. Binance bans addresses for up to three days.
 const MAX_BLOCK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -23,26 +25,31 @@ pub struct Rule {
 }
 
 /// Cost of one request against one limit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Charge {
-    key: &'static str,
+    key: Arc<str>,
     units: u32,
 }
 
 impl Charge {
-    /// Creates a charge of `units` against the limit named `key`.
-    pub const fn new(key: &'static str, units: u32) -> Self {
-        Self { key, units }
+    /// Creates a charge of `units` against the limit named `key`. Limits that
+    /// apply per account need the account in their name.
+    pub fn new(key: impl Into<Arc<str>>, units: u32) -> Self {
+        Self {
+            key: key.into(),
+            units,
+        }
     }
 
     /// Returns the name of the limit.
-    pub const fn key(&self) -> &'static str {
-        self.key
+    pub fn key(&self) -> &str {
+        &self.key
     }
 }
 
-/// How far into the reserve a request may go.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How far into the reserve a request may go, and who goes first when several
+/// wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
     /// Reads. They leave the whole reserve alone.
     Query,
@@ -99,91 +106,41 @@ impl Bucket {
     }
 }
 
-/// Rate limits shared by every client that counts against the same quota.
-#[derive(Debug, Default)]
-pub struct Limiter {
-    buckets: Mutex<HashMap<&'static str, Bucket>>,
+#[derive(Debug)]
+struct Waiter {
+    id: u64,
+    priority: Priority,
+    needs: Vec<(Arc<str>, u32)>,
 }
 
-impl Limiter {
-    /// Creates a limiter without limits.
-    pub fn new() -> Self {
-        Self::default()
-    }
+#[derive(Debug, Default)]
+struct State {
+    buckets: HashMap<Arc<str>, Bucket>,
+    waiters: Vec<Waiter>,
+    next_id: u64,
+}
 
-    /// Adds or replaces a limit. Usage counted so far is kept.
-    pub fn set_rule(&self, key: &'static str, rule: Rule) {
-        self.lock()
-            .entry(key)
-            .and_modify(|bucket| bucket.rule = rule)
-            .or_insert_with(|| Bucket {
-                rule,
-                used: VecDeque::new(),
-                blocked_until: None,
-            });
-    }
+enum Turn {
+    Taken,
+    /// Nobody is ahead, but there is no room before this time.
+    At(Instant),
+    /// Somebody is ahead. There is no room before this time either.
+    Behind(Instant),
+}
 
-    /// Raises the counted usage to what the venue reports. Lower reports are
-    /// ignored because they may predate requests still on their way.
-    pub fn observe(&self, key: &'static str, used: u32) {
-        let now = Instant::now();
-        if let Some(bucket) = self.lock().get_mut(key) {
-            bucket.expire(now);
-            let missing = used.saturating_sub(bucket.total());
-            if missing > 0 {
-                bucket.used.push_back((now, missing));
-            }
-        }
-    }
-
-    /// Stops all requests against a limit for a while. Never shortens an
-    /// earlier block, and caps the duration at a week.
-    pub fn block(&self, key: &'static str, duration: Duration) {
-        let until = Instant::now() + duration.min(MAX_BLOCK);
-        if let Some(bucket) = self.lock().get_mut(key) {
-            bucket.blocked_until = bucket.blocked_until.max(Some(until));
-        }
-    }
-
-    /// Waits until every charge fits, then takes all of them at once.
-    ///
-    /// # Errors
-    ///
-    /// Fails without taking anything or waiting when the charges cannot fit
-    /// before `deadline` ([`ErrorKind::RateLimited`]) or can never fit
-    /// ([`ErrorKind::Validation`]).
-    pub async fn acquire(
-        &self,
-        charges: &[Charge],
+impl State {
+    /// Takes the units, or says what to wait for. `id` is set for requests
+    /// that are already waiting.
+    fn try_take(
+        &mut self,
+        needs: &[(Arc<str>, u32)],
         priority: Priority,
-        deadline: Instant,
-    ) -> Result<(), Error> {
-        while let Some(ready) = self.try_take(charges, priority)? {
-            if ready > deadline {
-                let mut error = Error::new(
-                    ErrorKind::RateLimited,
-                    "the rate limit does not free up before the deadline",
-                );
-                error.retry_after = Some(ready.duration_since(Instant::now()));
-                return Err(error);
-            }
-            tokio::time::sleep_until(ready).await;
-        }
-        Ok(())
-    }
-
-    /// Takes all charges, or returns when to try again.
-    fn try_take(&self, charges: &[Charge], priority: Priority) -> Result<Option<Instant>, Error> {
-        let mut needs: HashMap<&'static str, u32> = HashMap::new();
-        for charge in charges {
-            let units = needs.entry(charge.key).or_default();
-            *units = units.saturating_add(charge.units);
-        }
+        id: Option<u64>,
+    ) -> Result<Turn, Error> {
         let now = Instant::now();
-        let mut buckets = self.lock();
         let mut ready = now;
-        for (key, units) in &needs {
-            let bucket = buckets.get_mut(key).ok_or_else(|| {
+        for (key, units) in needs {
+            let bucket = self.buckets.get_mut(key).ok_or_else(|| {
                 Error::new(ErrorKind::Validation, format!("unknown rate limit `{key}`"))
             })?;
             bucket.expire(now);
@@ -196,20 +153,163 @@ impl Limiter {
             }
             ready = ready.max(bucket.ready_at(*units, ceiling, now));
         }
+        let behind = self.waiters.iter().any(|waiter| {
+            let first = waiter.priority > priority
+                || (waiter.priority == priority && id.is_none_or(|id| waiter.id < id));
+            let shares = |(key, _): &(Arc<str>, u32)| needs.iter().any(|need| need.0 == *key);
+            first && waiter.needs.iter().any(shares)
+        });
+        if behind {
+            return Ok(Turn::Behind(ready));
+        }
         if ready > now {
-            return Ok(Some(ready));
+            return Ok(Turn::At(ready));
         }
         for (key, units) in needs {
-            if let Some(bucket) = buckets.get_mut(key) {
-                bucket.used.push_back((now, units));
+            if let Some(bucket) = self.buckets.get_mut(key) {
+                bucket.used.push_back((now, *units));
             }
         }
-        Ok(None)
+        Ok(Turn::Taken)
+    }
+}
+
+/// Rate limits shared by every client that counts against the same quota.
+///
+/// Waiting requests are served by priority, then in order of arrival. Requests
+/// that share no limit do not wait for each other.
+#[derive(Debug, Default)]
+pub struct Limiter {
+    state: Mutex<State>,
+    /// Signals that a waiter left or a rule changed.
+    changed: Notify,
+}
+
+impl Limiter {
+    /// Creates a limiter without limits.
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<&'static str, Bucket>> {
-        self.buckets.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Adds or replaces a limit. Usage counted so far is kept.
+    pub fn set_rule(&self, key: impl Into<Arc<str>>, rule: Rule) {
+        self.lock()
+            .buckets
+            .entry(key.into())
+            .and_modify(|bucket| bucket.rule = rule)
+            .or_insert_with(|| Bucket {
+                rule,
+                used: VecDeque::new(),
+                blocked_until: None,
+            });
+        self.changed.notify_waiters();
     }
+
+    /// Raises the counted usage to what the venue reports. Lower reports are
+    /// ignored because they may predate requests still on their way.
+    pub fn observe(&self, key: &str, used: u32) {
+        let now = Instant::now();
+        if let Some(bucket) = self.lock().buckets.get_mut(key) {
+            bucket.expire(now);
+            let missing = used.saturating_sub(bucket.total());
+            if missing > 0 {
+                bucket.used.push_back((now, missing));
+            }
+        }
+    }
+
+    /// Stops all requests against a limit for a while. Never shortens an
+    /// earlier block, and caps the duration at a week.
+    pub fn block(&self, key: &str, duration: Duration) {
+        let until = Instant::now() + duration.min(MAX_BLOCK);
+        if let Some(bucket) = self.lock().buckets.get_mut(key) {
+            bucket.blocked_until = bucket.blocked_until.max(Some(until));
+        }
+    }
+
+    /// Waits until every charge fits, then takes all of them at once.
+    ///
+    /// Dropping the future gives up the place in the queue and takes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Fails without taking anything when the charges do not fit before
+    /// `deadline` ([`ErrorKind::RateLimited`]), at once if that is already
+    /// certain, or when they can never fit ([`ErrorKind::Validation`]).
+    pub async fn acquire(
+        &self,
+        charges: &[Charge],
+        priority: Priority,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        let mut needs: Vec<(Arc<str>, u32)> = Vec::with_capacity(charges.len());
+        for charge in charges {
+            match needs.iter_mut().find(|need| need.0 == charge.key) {
+                Some(need) => need.1 = need.1.saturating_add(charge.units),
+                None => needs.push((charge.key.clone(), charge.units)),
+            }
+        }
+        let mut place: Option<Place<'_>> = None;
+        loop {
+            let mut changed = pin!(self.changed.notified());
+            // Listen before looking, so that no change is missed.
+            changed.as_mut().enable();
+            let wake = {
+                let mut state = self.lock();
+                let id = place.as_ref().map(|place| place.id);
+                let (ready, behind) = match state.try_take(&needs, priority, id)? {
+                    Turn::Taken => return Ok(()),
+                    Turn::At(ready) => (ready, false),
+                    Turn::Behind(ready) => (ready, true),
+                };
+                if ready > deadline || (behind && Instant::now() >= deadline) {
+                    return Err(refusal(ready));
+                }
+                if place.is_none() {
+                    let id = state.next_id;
+                    state.next_id += 1;
+                    state.waiters.push(Waiter {
+                        id,
+                        priority,
+                        needs: needs.clone(),
+                    });
+                    place = Some(Place { limiter: self, id });
+                }
+                if behind { deadline } else { ready }
+            };
+            tokio::select! {
+                () = sleep_until(wake) => {}
+                () = changed => {}
+            }
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A place in the queue, given up on drop.
+struct Place<'a> {
+    limiter: &'a Limiter,
+    id: u64,
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.limiter
+            .lock()
+            .waiters
+            .retain(|waiter| waiter.id != self.id);
+        self.limiter.changed.notify_waiters();
+    }
+}
+
+fn refusal(ready: Instant) -> Error {
+    let message = "the rate limit does not free up before the deadline";
+    let mut error = Error::new(ErrorKind::RateLimited, message);
+    error.retry_after = Some(ready.saturating_duration_since(Instant::now()));
+    error
 }
 
 #[cfg(test)]
@@ -353,5 +453,75 @@ mod tests {
         limiter.block("a", Duration::MAX);
         let error = take(&limiter, 1, Priority::Query, 0).await.unwrap_err();
         assert_eq!(error.retry_after, Some(MAX_BLOCK));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_cancel_goes_before_waiting_queries() {
+        let limiter = Arc::new(limiter(1, 0));
+        take(&limiter, 1, Priority::Query, 0).await.unwrap();
+        let start = Instant::now();
+        let wait = |priority| {
+            let limiter = limiter.clone();
+            tokio::spawn(async move {
+                take(&limiter, 1, priority, 60_000).await.unwrap();
+                start.elapsed().as_millis() / 10
+            })
+        };
+        // Queries arrive both before and after the others.
+        let mut queries: Vec<_> = (0..10).map(|_| wait(Priority::Query)).collect();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let order = wait(Priority::Order);
+        let cancel = wait(Priority::Cancel);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        queries.extend((0..10).map(|_| wait(Priority::Query)));
+        assert_eq!(cancel.await.unwrap(), 100);
+        assert_eq!(order.await.unwrap(), 200);
+        for (index, query) in queries.into_iter().enumerate() {
+            assert_eq!(query.await.unwrap(), 300 + 100 * index as u128);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn large_requests_are_not_starved_by_small_ones() {
+        let limiter = Arc::new(limiter(10, 0));
+        let busy = limiter.clone();
+        tokio::spawn(async move {
+            loop {
+                let limiter = busy.clone();
+                tokio::spawn(async move { take(&limiter, 1, Priority::Query, 5_000).await });
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        take(&limiter, 5, Priority::Query, 5_000).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_waiters_do_not_hold_up_others() {
+        let limiter = limiter(1, 0);
+        take(&limiter, 1, Priority::Query, 0).await.unwrap();
+        let waiting = take(&limiter, 1, Priority::Cancel, 60_000);
+        let abandoned = tokio::time::timeout(Duration::from_millis(100), waiting).await;
+        assert!(abandoned.is_err());
+        take(&limiter, 1, Priority::Query, 1_000).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keys_can_name_an_account() {
+        let limiter = Limiter::new();
+        for account in ["one", "two"] {
+            let window = Duration::from_secs(1);
+            let rule = Rule {
+                limit: 1,
+                window,
+                reserve: 0,
+            };
+            limiter.set_rule(format!("orders:{account}"), rule);
+            let charge = [Charge::new(format!("orders:{account}"), 1)];
+            limiter
+                .acquire(&charge, Priority::Order, within(0))
+                .await
+                .unwrap();
+        }
     }
 }

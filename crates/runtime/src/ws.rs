@@ -3,6 +3,10 @@
 //! [`spawn`] starts a task that owns one connection at a time. It reconnects
 //! with a growing delay, and a [`WsHandler`] supplies what is specific to a
 //! venue: where to connect, what to subscribe to and what messages mean.
+//!
+//! The underlying `tungstenite` library logs URLs, headers and messages at the
+//! `trace` level. These can contain keys, so applications must not enable
+//! `trace` for `tungstenite` and `tokio_tungstenite`.
 
 use std::convert::Infallible;
 use std::future::{Future, pending};
@@ -12,7 +16,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cex_core::{Error, ErrorKind, EventStream, GapReason};
-use futures_util::{SinkExt, StreamExt, stream};
+use futures_util::stream::{self, FuturesUnordered};
+use futures_util::{SinkExt, StreamExt};
 use rustls_platform_verifier::BuilderVerifierExt;
 use tokio::net::{TcpSocket, TcpStream, lookup_host};
 use tokio::sync::mpsc;
@@ -35,7 +40,8 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub struct WsConfig {
     /// Local address to connect from. `None` lets the system choose.
     pub local_ip: Option<IpAddr>,
-    /// Time limit for connecting, and for writing one message.
+    /// Time limit for each of finding the target, connecting and writing one
+    /// message.
     pub connect_timeout: Duration,
     /// Silence after which a ping is sent.
     pub ping_interval: Duration,
@@ -47,7 +53,7 @@ pub struct WsConfig {
     pub min_backoff: Duration,
     /// Longest delay between reconnects.
     pub max_backoff: Duration,
-    /// Events kept for a slow consumer before they are discarded.
+    /// Events kept for a slow consumer before they are discarded, at least 4.
     pub buffer: usize,
 }
 
@@ -99,20 +105,31 @@ pub enum WsMessage<'a> {
     Binary(&'a [u8]),
 }
 
-/// Collects what a handler wants to send.
-#[derive(Debug)]
-pub struct Outbox<E> {
-    events: mpsc::Sender<Result<E, Error>>,
-    lagged: bool,
-    frames: Vec<Message>,
+/// Whether subscriptions are active once [`WsHandler::on_open`] returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Subscribed {
+    /// They are part of the URL, so nothing can be missed from now on.
+    Now,
+    /// The venue confirms them with a message. The handler calls
+    /// [`Outbox::subscribed`] when it arrives.
+    Later,
 }
 
-impl<E> Outbox<E> {
+/// Collects what a handler wants to do. `E` are its events, `C` its commands.
+pub struct Outbox<E, C> {
+    events: mpsc::Sender<Result<E, Error>>,
+    lagged: bool,
+    subscribed: bool,
+    frames: Vec<Message>,
+    tasks: FuturesUnordered<BoxFuture<C>>,
+}
+
+impl<E, C> Outbox<E, C> {
     /// Passes an event to the consumer.
     ///
     /// If the consumer is too slow, this and all later events are discarded
-    /// until it has caught up. Then [`WsHandler::on_gap`] is called with
-    /// [`GapReason::Lagged`].
+    /// until it has made room for half the buffer. Then [`WsHandler::on_gap`]
+    /// is called with [`GapReason::Lagged`].
     pub fn emit(&mut self, event: E) {
         if !self.lagged {
             let result = self.events.try_send(Ok(event));
@@ -123,6 +140,17 @@ impl<E> Outbox<E> {
     /// Sends a text message to the server after the current callback.
     pub fn send_text(&mut self, text: impl Into<String>) {
         self.frames.push(Message::text(text.into()));
+    }
+
+    /// Reports that all subscriptions are active, see [`Subscribed::Later`].
+    pub fn subscribed(&mut self) {
+        self.subscribed = true;
+    }
+
+    /// Runs a future beside the session and passes its result to
+    /// [`WsHandler::on_command`]. It is dropped if the connection ends first.
+    pub fn run(&mut self, future: impl Future<Output = C> + Send + 'static) {
+        self.tasks.push(Box::pin(future));
     }
 }
 
@@ -141,7 +169,7 @@ pub trait WsHandler: Send + 'static {
     fn target(&mut self) -> impl Future<Output = Result<WsTarget, Error>> + Send;
 
     /// Called after every successful connection, to subscribe.
-    fn on_open(&mut self, out: &mut Outbox<Self::Event>);
+    fn on_open(&mut self, out: &mut Outbox<Self::Event, Self::Command>) -> Subscribed;
 
     /// Handles one message.
     ///
@@ -151,16 +179,18 @@ pub trait WsHandler: Send + 'static {
     fn on_message(
         &mut self,
         message: WsMessage<'_>,
-        out: &mut Outbox<Self::Event>,
+        out: &mut Outbox<Self::Event, Self::Command>,
     ) -> Result<(), Error>;
 
     /// Handles a command. Commands sent while disconnected arrive after
     /// [`WsHandler::on_open`].
-    fn on_command(&mut self, command: Self::Command, out: &mut Outbox<Self::Event>);
+    fn on_command(&mut self, command: Self::Command, out: &mut Outbox<Self::Event, Self::Command>);
 
-    /// Tells the consumer that events may be missing. After a reconnect this
-    /// follows [`WsHandler::on_open`].
-    fn on_gap(&mut self, reason: GapReason, out: &mut Outbox<Self::Event>);
+    /// Tells the consumer that events may be missing.
+    ///
+    /// An interruption causes [`GapReason::Disconnected`] at once and
+    /// [`GapReason::Reconnected`] when the subscriptions are active again.
+    fn on_gap(&mut self, reason: GapReason, out: &mut Outbox<Self::Event, Self::Command>);
 
     /// Starts periodic work such as extending a key. Messages are handled
     /// while it runs.
@@ -207,7 +237,7 @@ pub fn spawn<H: WsHandler>(
     handler: H,
     config: WsConfig,
 ) -> (WsHandle<H::Command>, EventStream<H::Event>) {
-    let (events, mut receiver) = mpsc::channel(config.buffer.max(1));
+    let (events, mut receiver) = mpsc::channel(config.buffer.max(4));
     let (commands, command_receiver) = mpsc::unbounded_channel();
     let session = Session {
         handler,
@@ -216,9 +246,11 @@ pub fn spawn<H: WsHandler>(
         out: Outbox {
             events: events.clone(),
             lagged: false,
+            subscribed: false,
             frames: Vec::new(),
+            tasks: FuturesUnordered::new(),
         },
-        opened: false,
+        link: Link::New,
     };
     tokio::spawn(async move {
         tokio::select! {
@@ -233,13 +265,22 @@ pub fn spawn<H: WsHandler>(
     (WsHandle { commands }, Box::pin(stream))
 }
 
+/// What the consumer knows about the connection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Link {
+    /// Never subscribed so far.
+    New,
+    Up,
+    /// Subscribed before, but interrupted.
+    Down,
+}
+
 struct Session<H: WsHandler> {
     handler: H,
     config: WsConfig,
     commands: mpsc::UnboundedReceiver<H::Command>,
-    out: Outbox<H::Event>,
-    /// Whether any connection has succeeded.
-    opened: bool,
+    out: Outbox<H::Event, H::Command>,
+    link: Link,
 }
 
 impl<H: WsHandler> Session<H> {
@@ -252,6 +293,10 @@ impl<H: WsHandler> Session<H> {
             if is_final(error.kind) {
                 return error;
             }
+            if self.link == Link::Up {
+                self.link = Link::Down;
+                self.handler.on_gap(GapReason::Disconnected, &mut self.out);
+            }
             if started.elapsed() >= self.config.max_backoff {
                 backoff = self.config.min_backoff;
             }
@@ -259,24 +304,51 @@ impl<H: WsHandler> Session<H> {
                 .mul_f64(0.5 + fastrand::f64() / 2.0)
                 .max(error.retry_after.unwrap_or_default());
             tracing::warn!(%error, ?delay, "WebSocket session interrupted, reconnecting");
-            sleep(delay).await;
+            self.reporting_lag(sleep(delay)).await;
             backoff = (backoff * 2).min(self.config.max_backoff);
         }
     }
 
     async fn connect_and_run(&mut self) -> Result<Infallible, Error> {
-        let target = self.handler.target().await?;
-        let mut socket = timeout(self.config.connect_timeout, connect(target, &self.config))
+        let limit = self.config.connect_timeout;
+        let target = timeout(limit, self.handler.target())
+            .await
+            .map_err(|_| Error::new(ErrorKind::Timeout, "finding the target took too long"))??;
+        let connecting = timeout(limit, connect(target, self.config.clone()));
+        let mut socket = self
+            .reporting_lag(connecting)
             .await
             .map_err(|_| Error::new(ErrorKind::Timeout, "connecting took too long"))??;
         self.out.frames.clear();
-        self.handler.on_open(&mut self.out);
-        if self.opened {
-            self.handler.on_gap(GapReason::Reconnected, &mut self.out);
+        self.out.tasks.clear();
+        self.out.subscribed = false;
+        if self.handler.on_open(&mut self.out) == Subscribed::Now {
+            self.out.subscribed = true;
         }
-        self.opened = true;
         self.flush(&mut socket).await?;
         self.run(socket).await
+    }
+
+    /// Waits for a future that has nothing to do with the consumer, while
+    /// still telling a slow consumer what it missed.
+    async fn reporting_lag<T>(&mut self, future: impl Future<Output = T>) -> T {
+        let events = self.out.events.clone();
+        let mut future = pin!(future);
+        loop {
+            tokio::select! {
+                output = &mut future => return output,
+                () = caught_up(&events), if self.out.lagged => self.report_lag(),
+            }
+        }
+    }
+
+    fn report_lag(&mut self) {
+        self.out.lagged = false;
+        self.handler.on_gap(GapReason::Lagged, &mut self.out);
+        if self.link == Link::Down {
+            // The original report may have been discarded.
+            self.handler.on_gap(GapReason::Disconnected, &mut self.out);
+        }
     }
 
     async fn run(&mut self, mut socket: Socket) -> Result<Infallible, Error> {
@@ -312,12 +384,10 @@ impl<H: WsHandler> Session<H> {
                     Some(command) => self.handler.on_command(command, &mut self.out),
                     None => commands_open = false,
                 },
-                // Resolves as soon as the consumer has made room.
-                permit = events.reserve(), if self.out.lagged => {
-                    drop(permit);
-                    self.out.lagged = false;
-                    self.handler.on_gap(GapReason::Lagged, &mut self.out);
+                Some(command) = self.out.tasks.next(), if !self.out.tasks.is_empty() => {
+                    self.handler.on_command(command, &mut self.out);
                 }
+                () = caught_up(&events), if self.out.lagged => self.report_lag(),
                 () = next_tick(&mut ticks), if tick.is_none() => {
                     tick = Some(self.handler.on_tick());
                 }
@@ -343,7 +413,15 @@ impl<H: WsHandler> Session<H> {
         }
     }
 
+    /// Carries out what the last callback asked for.
     async fn flush(&mut self, socket: &mut Socket) -> Result<(), Error> {
+        if self.out.subscribed && self.link != Link::Up {
+            let interrupted = self.link == Link::Down;
+            self.link = Link::Up;
+            if interrupted {
+                self.handler.on_gap(GapReason::Reconnected, &mut self.out);
+            }
+        }
         for frame in self.out.frames.drain(..) {
             timeout(self.config.connect_timeout, socket.send(frame))
                 .await
@@ -352,6 +430,13 @@ impl<H: WsHandler> Session<H> {
         }
         Ok(())
     }
+}
+
+/// Resolves once half the buffer is free. Resuming earlier would only fill it
+/// with gap reports.
+async fn caught_up<T>(events: &mpsc::Sender<T>) {
+    // An error means that nobody is listening, which ends the session anyway.
+    let _ = events.reserve_many(events.max_capacity() / 2).await;
 }
 
 async fn next_tick(ticks: &mut Option<Interval>) {
@@ -380,7 +465,7 @@ fn is_final(kind: ErrorKind) -> bool {
     )
 }
 
-async fn connect(target: WsTarget, config: &WsConfig) -> Result<Socket, Error> {
+async fn connect(target: WsTarget, config: WsConfig) -> Result<Socket, Error> {
     let invalid = |what: &str| Error::new(ErrorKind::Validation, format!("invalid {what}"));
     let mut request = target
         .url
@@ -401,7 +486,7 @@ async fn connect(target: WsTarget, config: &WsConfig) -> Result<Socket, Error> {
     let host = uri.host().ok_or_else(|| invalid("WebSocket URL"))?;
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
-    let stream = open_tcp(host, port, config.local_ip)
+    let stream = open_tcp(host, port, &config)
         .await
         .map_err(|error| Error::new(ErrorKind::Network, error.to_string()))?;
     let connector = if secure {
@@ -415,15 +500,19 @@ async fn connect(target: WsTarget, config: &WsConfig) -> Result<Socket, Error> {
     Ok(socket)
 }
 
-async fn open_tcp(host: &str, port: u16, local_ip: Option<IpAddr>) -> std::io::Result<TcpStream> {
+async fn open_tcp(host: &str, port: u16, config: &WsConfig) -> std::io::Result<TcpStream> {
+    let local_ip = config.local_ip;
+    // Leaves time to try another address when one does not answer.
+    let limit = config.connect_timeout / 3;
     let mut failure = std::io::Error::other("the host has no usable address");
     for address in lookup_host((host, port)).await? {
         if local_ip.is_some_and(|local| local.is_ipv4() != address.is_ipv4()) {
             continue;
         }
-        match open_address(address, local_ip).await {
-            Ok(stream) => return Ok(stream),
-            Err(error) => failure = error,
+        match timeout(limit, open_address(address, local_ip)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(error)) => failure = error,
+            Err(_) => failure = std::io::ErrorKind::TimedOut.into(),
         }
     }
     Err(failure)
@@ -469,6 +558,11 @@ fn describe(error: &tungstenite::Error) -> Error {
                 format!("the WebSocket handshake was refused with HTTP {status}"),
             );
             error.venue_code = Some(status.to_string());
+            error.retry_after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok()?.trim().parse().ok())
+                .map(Duration::from_secs);
             error
         }
         tungstenite::Error::Url(_) => Error::new(ErrorKind::Validation, "invalid WebSocket URL"),

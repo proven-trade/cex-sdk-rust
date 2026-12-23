@@ -24,8 +24,11 @@ enum Reply {
 const OK: Reply = Reply::Send("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
 const UNAVAILABLE: Reply =
     Reply::Send("HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n");
-const CHARGE: &[Charge] = &[Charge::new("a", 1)];
 const SECOND: Duration = Duration::from_secs(1);
+
+fn charge() -> [Charge; 1] {
+    [Charge::new("a", 1)]
+}
 
 struct Server {
     address: SocketAddr,
@@ -111,7 +114,7 @@ fn executor() -> (Executor, Arc<Limiter>) {
 async fn order(executor: &Executor, url: &str) -> Result<Response, SendFailure> {
     let build = || Ok(Request::post(url).header("x-key", "k").body("qty=1"));
     executor
-        .mutate(CHARGE, Priority::Order, SECOND, build)
+        .mutate(&charge(), Priority::Order, SECOND, build)
         .await
 }
 
@@ -205,13 +208,13 @@ async fn queries_retry_once() {
     for first in [UNAVAILABLE, Reply::Drop] {
         let server = Server::start(vec![first, OK]).await;
         let build = || Ok(Request::get(server.url()));
-        let response = executor.query(CHARGE, 3 * SECOND, build).await.unwrap();
+        let response = executor.query(&charge(), 3 * SECOND, build).await.unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(server.requests(), 2);
     }
     let server = Server::start(vec![UNAVAILABLE]).await;
     let build = || Ok(Request::get(server.url()));
-    let response = executor.query(CHARGE, 3 * SECOND, build).await.unwrap();
+    let response = executor.query(&charge(), 3 * SECOND, build).await.unwrap();
     assert_eq!(response.status, 503);
     assert_eq!(server.requests(), 2);
 }
@@ -253,7 +256,7 @@ async fn requests_are_built_after_the_rate_limit_wait() {
         Ok(Request::delete(server.url()))
     };
     executor
-        .mutate(CHARGE, Priority::Cancel, SECOND, build)
+        .mutate(&charge(), Priority::Cancel, SECOND, build)
         .await
         .unwrap();
     assert!(built.unwrap() >= Duration::from_millis(400));
@@ -263,11 +266,19 @@ async fn requests_are_built_after_the_rate_limit_wait() {
 async fn malformed_requests_are_not_sent() {
     let (executor, _) = executor();
     let bad = || Ok(Request::put("not a url?k=topsecret"));
-    let error = not_sent(executor.mutate(CHARGE, Priority::Order, SECOND, bad).await);
+    let error = not_sent(
+        executor
+            .mutate(&charge(), Priority::Order, SECOND, bad)
+            .await,
+    );
     assert_eq!(error.kind, ErrorKind::Validation);
     assert!(!format!("{error:?}").contains("topsecret"));
     let bad = || Ok(Request::get("http://127.0.0.1:1/").header("x-key", "top\nsecret"));
-    let error = not_sent(executor.mutate(CHARGE, Priority::Order, SECOND, bad).await);
+    let error = not_sent(
+        executor
+            .mutate(&charge(), Priority::Order, SECOND, bad)
+            .await,
+    );
     assert_eq!(error.kind, ErrorKind::Validation);
 }
 
@@ -308,7 +319,10 @@ async fn an_unlimited_timeout_is_accepted() {
     let server = Server::start(vec![OK]).await;
     let build = || Ok(Request::get(server.url()));
     let (executor, _) = executor();
-    let response = executor.query(CHARGE, Duration::MAX, build).await.unwrap();
+    let response = executor
+        .query(&charge(), Duration::MAX, build)
+        .await
+        .unwrap();
     assert_eq!(response.status, 200);
 }
 
@@ -341,4 +355,16 @@ async fn a_rate_limit_counts_even_if_its_body_is_cut_short() {
     let error = not_sent(order(&executor, &server.url()).await);
     assert_eq!(error.kind, ErrorKind::RateLimited);
     assert_eq!(server.requests(), 1);
+}
+
+#[tokio::test]
+async fn no_time_left_means_not_sent() {
+    let server = Server::start(vec![OK]).await;
+    let build = || Ok(Request::post(server.url()));
+    let result = executor()
+        .0
+        .mutate(&charge(), Priority::Order, Duration::ZERO, build)
+        .await;
+    assert_eq!(not_sent(result).kind, ErrorKind::Timeout);
+    assert_eq!(server.requests(), 0);
 }

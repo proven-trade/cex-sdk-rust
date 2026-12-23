@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use cex_core::Error;
+use cex_core::{Error, ErrorKind};
 use tokio::time::Instant;
 
 use crate::{Charge, Http, Limiter, Priority, Request, Response, SendFailure};
@@ -102,13 +102,20 @@ impl Executor {
         deadline: Instant,
         build: impl FnOnce() -> Result<Request, Error>,
     ) -> Result<Response, Attempt> {
+        let started = Instant::now();
         self.limiter
             .acquire(charges, priority, deadline)
             .await
             .map_err(Attempt::Refused)?;
+        let waited = started.elapsed();
         let request = build().map_err(Attempt::Refused)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
-        self.http
+        if remaining.is_zero() {
+            let message = "no time was left to send the request";
+            return Err(Attempt::Refused(Error::new(ErrorKind::Timeout, message)));
+        }
+        let result = self
+            .http
             .send_observed(request, remaining, |head| {
                 if let Some(pause) = requested_pause(head) {
                     for charge in charges {
@@ -116,8 +123,15 @@ impl Executor {
                     }
                 }
             })
-            .await
-            .map_err(Attempt::Failed)
+            .await;
+        let elapsed = started.elapsed() - waited;
+        match &result {
+            Ok(response) => {
+                tracing::debug!(?priority, ?waited, ?elapsed, status = response.status);
+            }
+            Err(failure) => tracing::debug!(?priority, ?waited, ?elapsed, ?failure),
+        }
+        result.map_err(Attempt::Failed)
     }
 }
 
