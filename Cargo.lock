@@ -161,6 +161,8 @@ dependencies = [
  "fastrand",
  "futures-util",
  "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
  "tokio",
  "tokio-tungstenite",
  "tracing",

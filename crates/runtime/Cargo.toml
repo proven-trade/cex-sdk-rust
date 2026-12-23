@@ -13,6 +13,8 @@ cex-core.workspace = true
 fastrand.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
 reqwest.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
 tokio = { workspace = true, features = ["net"] }
 tokio-tungstenite.workspace = true
 tracing.workspace = true
