@@ -1,4 +1,5 @@
-//! One function must trade futures at Binance and stocks at KIS unchanged.
+//! One function must trade futures at Binance and stocks at KIS and Kiwoom
+//! unchanged.
 
 // The mock servers of the adapters.
 #[path = "../../binance/tests/common/mod.rs"]
@@ -8,6 +9,8 @@ mod common;
 mod exchange;
 #[path = "../../kis/tests/common/mod.rs"]
 mod kis;
+#[path = "../../kiwoom/tests/common/mod.rs"]
+mod kiwoom;
 
 use cex_sdk::kis::Environment;
 use cex_sdk::{
@@ -128,6 +131,46 @@ async fn trades_stocks_at_kis() {
             (row.filled, row.rest) = (row.qty, 0);
         });
     };
+    let run = round_trip(&client, &instrument, "3".parse().unwrap(), trade);
+    let (tif, _socket) = tokio::join!(run, serve);
+    assert_eq!(tif, Some(TimeInForce::Day));
+}
+
+#[tokio::test]
+async fn trades_stocks_at_kiwoom() {
+    let now = cex_runtime::Clock::new().now();
+    let (date, time) = kiwoom::korean(now);
+    let broker = kiwoom::broker::Broker::start(date, time).await;
+    let client = kiwoom::client(&broker.server);
+    let serve = async {
+        let mut socket = broker.server.accept().await;
+        for name in ["LOGIN", "REG"] {
+            let request: Value = serde_json::from_str(&socket.receive().await.unwrap()).unwrap();
+            assert_eq!(request["trnm"], name);
+            let answer = json!({"trnm": name, "return_code": 0, "return_msg": ""});
+            socket.send(answer.to_string()).await;
+        }
+        let mut values = serde_json::Map::from_iter([("21".to_owned(), "100000".into())]);
+        for field in 41..=80 {
+            let value = match field {
+                41 => "-70100",
+                51 => "-70000",
+                61 | 71 => "5",
+                _ => "0",
+            };
+            values.insert(field.to_string(), value.into());
+        }
+        let data = json!([{"type": "0D", "name": "", "item": "005930", "values": values}]);
+        let book = json!({"trnm": "REAL", "data": data});
+        socket.send(book.to_string()).await;
+        socket
+    };
+    let trade = |number: &str| {
+        broker.edit(number.parse().unwrap(), |row| {
+            (row.filled, row.rest) = (row.qty, 0);
+        });
+    };
+    let instrument = kiwoom::instrument();
     let run = round_trip(&client, &instrument, "3".parse().unwrap(), trade);
     let (tif, _socket) = tokio::join!(run, serve);
     assert_eq!(tif, Some(TimeInForce::Day));

@@ -1,6 +1,6 @@
 # 새 기관 추가하기
 
-`crates/kis`(REST 토큰, 공유 실시간 연결)나 `crates/binance`(서명, 스트림별 연결) 중 비슷한 쪽을 본보기로 삼는다.
+`crates/kiwoom`(국내 증권사)이나 `crates/binance`(서명, 스트림별 연결) 중 비슷한 쪽을 본보기로 삼는다.
 
 ## 1. 사실 확인
 
@@ -15,7 +15,7 @@
 
 ## 2. crate 만들기
 
-`crates/<기관>`에 만들고 `cex-core`와 `cex-runtime`에만 의존한다. 다른 기관의 crate에는 의존하지 않는다.
+`crates/<기관>`에 만들고 `cex-core`와 `cex-runtime`에만 의존한다. 다른 기관의 crate에는 의존하지 않는다. 국내 증권사는 `cex-krx`도 쓴다.
 
 | 필요한 것 | `cex-runtime`에서 쓸 것 |
 |---|---|
@@ -24,6 +24,15 @@
 | 호출 제한 | `Limiter`, `Rule`, `Charge`, `Priority`. 취소를 위한 여유분을 둔다 |
 | 주문 결과 | `Failure`와 `outcome` |
 | 실시간 연결 | `ws::open`. 연결 하나를 나눠 쓰면 `ws::spawn`과 `feed` |
+
+국내 증권사는 다음을 `cex-krx`에서 가져온다. 특정 증권사의 형식은 `cex-krx`에 넣지 않는다.
+
+| 필요한 것 | `cex-krx`에서 쓸 것 |
+|---|---|
+| 호가단위, 장 시간, 주문 규칙, 한국 시각 | `ticks`, `session_state`, `check_effect`, `check_amendment`, `Date` |
+| 접근 토큰 | `token::{Issuer, Tokens, current}` |
+| 당일 주문 이력에서 상태와 주문 찾기 | `history::{Row, Rows}` |
+| 하나뿐인 실시간 연결의 공유와 재연결 | `hub::{Connection, Protocol}` |
 
 ## 3. trait 구현
 

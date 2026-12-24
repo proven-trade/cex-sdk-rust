@@ -8,17 +8,20 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["binance", "kis"]
+default = ["binance", "kis", "kiwoom"]
 binance = ["dep:cex-binance"]
 kis = ["dep:cex-kis"]
+kiwoom = ["dep:cex-kiwoom"]
 
 [dependencies]
 cex-binance = { workspace = true, optional = true }
 cex-core.workspace = true
 cex-kis = { workspace = true, optional = true }
+cex-kiwoom = { workspace = true, optional = true }
 cex-runtime.workspace = true
 
 [dev-dependencies]
+cex-krx.workspace = true
 cex-book.workspace = true
 cex-testkit.workspace = true
 encoding_rs.workspace = true
@@ -30,7 +33,7 @@ zip.workspace = true
 
 [[test]]
 name = "portable"
-required-features = ["binance", "kis"]
+required-features = ["binance", "kis", "kiwoom"]
 
 [[test]]
 name = "ui"

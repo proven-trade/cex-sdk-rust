@@ -32,3 +32,5 @@ pub use cex_runtime::{HttpConfig, Limiter};
 pub use cex_binance as binance;
 #[cfg(feature = "kis")]
 pub use cex_kis as kis;
+#[cfg(feature = "kiwoom")]
+pub use cex_kiwoom as kiwoom;

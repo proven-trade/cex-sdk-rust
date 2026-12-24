@@ -20,7 +20,8 @@ tracing.workspace = true
 [dev-dependencies]
 cex-testkit.workspace = true
 futures-util.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
