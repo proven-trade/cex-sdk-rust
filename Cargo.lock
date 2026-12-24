@@ -250,6 +250,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "cex-sdk"
+version = "0.0.0"
+dependencies = [
+ "cex-binance",
+ "cex-book",
+ "cex-core",
+ "cex-kis",
+ "cex-runtime",
+ "cex-testkit",
+ "encoding_rs",
+ "futures-util",
+ "serde_json",
+ "tokio",
+ "trybuild",
+ "zip",
+]
+
+[[package]]
 name = "cex-testkit"
 version = "0.0.0"
 dependencies = [

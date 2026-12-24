@@ -61,6 +61,11 @@ impl OrderEvents for Kis {
     /// after a fill, are fetched with a query, so an [`OrderEvent::Update`]
     /// follows a little later and shows the state at that time. Fills have no
     /// identifier. Compare them with orders by the order number.
+    ///
+    /// KIS offers no encrypted connection. Notices are encrypted one by one,
+    /// but their key and the HTS user travel in clear text, so somebody on the
+    /// network path can read and forge fills. Updates come from the protected
+    /// REST API. Where the path is not trusted, act on those.
     async fn order_events(&self) -> Result<EventStream<OrderEvent>, Error> {
         self.account()?;
         let user = self.inner.config.hts_id.as_ref().ok_or_else(|| {

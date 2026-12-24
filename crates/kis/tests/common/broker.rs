@@ -56,6 +56,9 @@ impl Broker {
         let state = Arc::new(Mutex::new(State::default()));
         let shared = state.clone();
         let server = venue(move |request| {
+            if request.path == "/oauth2/Approval" {
+                return Reply::new(200, r#"{"approval_key":"approval"}"#);
+            }
             let mut state = shared.lock().unwrap();
             let fault = match request.method.as_str() {
                 "GET" => None,

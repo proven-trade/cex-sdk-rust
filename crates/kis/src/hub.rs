@@ -549,6 +549,11 @@ impl Session {
         content: &str,
         out: &mut Out,
     ) -> Option<()> {
+        // The connection is not protected, so the message itself does not
+        // decide whether it has to be encrypted.
+        if [NOTICES, NOTICES_PAPER].contains(&id) && !encrypted {
+            return None;
+        }
         let decrypted;
         let content = if encrypted {
             decrypted = self.cipher.as_ref()?.decrypt(content)?;

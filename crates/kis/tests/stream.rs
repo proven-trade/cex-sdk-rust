@@ -318,7 +318,7 @@ async fn gives_up_without_approval() {
     assert_eq!(result.err().unwrap().kind, ErrorKind::Authentication);
 }
 
-fn notice(fields: &[(usize, &str)]) -> String {
+fn plain_notice(fields: &[(usize, &str)]) -> String {
     let mut notice = vec![""; 26];
     let defaults = [
         (1, "1234567801"),
@@ -338,7 +338,11 @@ fn notice(fields: &[(usize, &str)]) -> String {
     for (index, value) in defaults.iter().chain(fields) {
         notice[*index] = value;
     }
-    let plain = notice.join("^");
+    notice.join("^")
+}
+
+fn notice(fields: &[(usize, &str)]) -> String {
+    let plain = plain_notice(fields);
     let cipher = cbc::Encryptor::<aes::Aes256>::new_from_slices(KEY.as_bytes(), IV.as_bytes());
     let bytes = cipher
         .unwrap()
@@ -393,10 +397,13 @@ async fn reports_fills_and_order_states() {
         panic!("expected an update");
     };
     assert_eq!(order.reference.order_id.as_str(), "0000000005");
-    // Unreadable content.
-    socket.send("1|H0STCNI0|001|AAAA").await;
-    let expected = OrderEvent::Gap(GapReason::Undecodable);
-    assert_eq!(next(&mut events).await, expected);
+    // Unreadable content, and a notice that anyone could have written.
+    let plain = format!("0|H0STCNI0|001|{}", plain_notice(&[]));
+    for bad in ["1|H0STCNI0|001|AAAA", &plain] {
+        socket.send(bad).await;
+        let expected = OrderEvent::Gap(GapReason::Undecodable);
+        assert_eq!(next(&mut events).await, expected, "{bad}");
+    }
 }
 
 #[tokio::test]

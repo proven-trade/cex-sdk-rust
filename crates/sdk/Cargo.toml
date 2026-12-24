@@ -1,0 +1,45 @@
+[package]
+name = "cex-sdk"
+description = "One API for crypto exchanges and Korean securities brokers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["binance", "kis"]
+binance = ["dep:cex-binance"]
+kis = ["dep:cex-kis"]
+
+[dependencies]
+cex-binance = { workspace = true, optional = true }
+cex-core.workspace = true
+cex-kis = { workspace = true, optional = true }
+cex-runtime.workspace = true
+
+[dev-dependencies]
+cex-book.workspace = true
+cex-testkit.workspace = true
+encoding_rs.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+trybuild.workspace = true
+zip.workspace = true
+
+[[test]]
+name = "portable"
+required-features = ["binance", "kis"]
+
+[[test]]
+name = "ui"
+required-features = ["binance", "kis"]
+
+[[bench]]
+name = "latency"
+harness = false
+required-features = ["binance"]
+
+[lints]
+workspace = true

@@ -1,0 +1,16 @@
+error[E0277]: the trait bound `Kis: PerpSettings` is not satisfied
+ --> tests/ui/kis_has_no_leverage.rs:9:22
+  |
+9 |     needs_leverage::<Kis>();
+  |                      ^^^ the trait `PerpSettings` is not implemented for `Kis`
+  |
+help: the trait `PerpSettings` is implemented for `Usdm`
+ --> $WORKSPACE/crates/binance/src/account.rs
+  |
+  | impl PerpSettings for Usdm {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `needs_leverage`
+ --> tests/ui/kis_has_no_leverage.rs:5:22
+  |
+5 | fn needs_leverage<V: PerpSettings>() {}
+  |                      ^^^^^^^^^^^^ required by this bound in `needs_leverage`

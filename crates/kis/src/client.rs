@@ -68,7 +68,8 @@ impl Environment {
 pub struct Endpoints {
     /// REST API.
     pub rest: String,
-    /// Real-time data.
+    /// Real-time data. KIS offers no encrypted connection, see
+    /// [`OrderEvents`](cex_core::OrderEvents) of [`Kis`].
     pub stream: String,
     /// Product lists, which are the same for all environments.
     pub master: String,

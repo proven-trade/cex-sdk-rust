@@ -11,39 +11,12 @@ use cex_kis::{Environment, Exchange, Kis, KisOptions};
 use cex_runtime::Clock;
 use cex_testkit::conformance;
 use common::broker::{Broker, CHANGE, Fault, HISTORY, ORDER, Row};
-use common::{client, config, samsung};
+use common::{client, config, korean, samsung};
 
 const DAY: i64 = 86_400_000;
 
 fn now() -> Timestamp {
     Clock::new().now()
-}
-
-/// Date and time in Seoul as the venue writes them.
-fn korean(time: Timestamp) -> (String, String) {
-    let seconds = (time.0 + 9 * 3_600_000).div_euclid(1000);
-    let (days, rest) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
-    // Searching is slow but independent of the code under test.
-    let mut date = (1970, 1, 1);
-    for _ in 0..days {
-        let (year, month, day) = date;
-        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-        let length = match month {
-            2 if leap => 29,
-            2 => 28,
-            4 | 6 | 9 | 11 => 30,
-            _ => 31,
-        };
-        date = match (month, day) {
-            (12, 31) => (year + 1, 1, 1),
-            _ if day == length => (year, month + 1, 1),
-            _ => (year, month, day + 1),
-        };
-    }
-    (
-        format!("{:04}{:02}{:02}", date.0, date.1, date.2),
-        format!("{:02}{:02}{:02}", rest / 3600, rest / 60 % 60, rest % 60),
-    )
 }
 
 async fn broker() -> (Broker, Kis) {

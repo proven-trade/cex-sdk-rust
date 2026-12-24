@@ -72,12 +72,15 @@ impl Exchange {
         self.state.lock().unwrap().fault = Some(fault);
     }
 
-    /// Fills part of the order with this number.
+    /// Fills all or part of the order with this number.
     pub fn fill(&self, number: usize, filled: &str) {
         let mut state = self.state.lock().unwrap();
         let order = &mut state.orders[number - 1];
         order.filled = filled.into();
-        order.status = "PARTIALLY_FILLED";
+        order.status = match order.filled == order.qty {
+            true => "FILLED",
+            false => "PARTIALLY_FILLED",
+        };
     }
 
     pub fn order_count(&self) -> usize {
@@ -145,6 +148,16 @@ fn respond(state: &mut State, request: &MockRequest) -> Reply {
                 .collect();
             Reply::new(200, format!("[{}]", open.join(",")))
         }
+        ("GET", "/fapi/v1/exchangeInfo") => Reply::new(
+            200,
+            r#"{"rateLimits":[],"symbols":[{"symbol":"BTCUSDT","contractType":"PERPETUAL",
+                "status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","marginAsset":"USDT",
+                "filters":[]}]}"#,
+        ),
+        ("GET", "/fapi/v1/depth") => Reply::new(
+            200,
+            r#"{"lastUpdateId":1,"T":1,"bids":[["50000.0","1"]],"asks":[["50000.1","1"]]}"#,
+        ),
         _ => Reply::new(404, "not found"),
     }
 }
