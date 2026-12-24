@@ -513,11 +513,15 @@ impl Session {
                 return Err(error);
             }
             code if body.rt_cd == "0" || code == "OPSP0002" => {
-                if [NOTICES, NOTICES_PAPER].contains(&id) && body.output.is_some() {
-                    self.cipher = body.output;
-                }
-                for (topic, sent) in &mut self.sent {
-                    sent.confirmed |= topic.id == id && topic.key == key;
+                let mut sent = self.sent.iter_mut();
+                let answered = sent
+                    .find(|(topic, sent)| !sent.confirmed && topic.id == id && topic.key == key);
+                // Anything else is no answer to a request.
+                if let Some((_, sent)) = answered {
+                    sent.confirmed = true;
+                    if [NOTICES, NOTICES_PAPER].contains(&id) {
+                        self.cipher = body.output;
+                    }
                 }
             }
             code => {
@@ -715,6 +719,7 @@ impl WsHandler for Session {
         self.sent.clear();
         self.lookups.clear();
         self.cipher = None;
+        self.known = Known::default();
         self.sync(out);
         Subscribed::Later
     }
@@ -739,6 +744,7 @@ impl WsHandler for Session {
                     Err(_) if again => {}
                     Err(error) => {
                         tracing::warn!(%error, "could not fetch an order after a notice");
+                        self.known.forget(&number);
                         self.emit(&OrderEvent::Gap(GapReason::Unresolved));
                     }
                 }

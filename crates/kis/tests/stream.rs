@@ -559,3 +559,78 @@ async fn ignores_failed_unsubscribing() {
     assert_eq!(price(next(&mut first).await), "100");
     assert_eq!(price(next(&mut second).await), "100");
 }
+
+/// The connection is not protected, so a notice can contain anything.
+#[tokio::test]
+async fn survives_absurd_quantities() {
+    let server = server().await;
+    let client = client(&server);
+    let serve = async {
+        let mut socket = server.accept().await;
+        confirm(&mut socket, 1).await;
+        socket
+    };
+    let (events, mut socket) = tokio::join!(client.order_events(), serve);
+    let mut events = events.unwrap();
+    for qty in ["70000000000000000000000000000", "-4", "0"] {
+        socket.send(notice(&[(9, qty)])).await;
+        let event = next(&mut events).await;
+        assert_eq!(event, OrderEvent::Gap(GapReason::Undecodable), "{qty}");
+    }
+    socket.send(notice(&[(10, "-70000")])).await;
+    assert_eq!(
+        next(&mut events).await,
+        OrderEvent::Gap(GapReason::Undecodable)
+    );
+    socket.send(notice(&[])).await;
+    assert!(matches!(next(&mut events).await, OrderEvent::Fill(_)));
+}
+
+/// A repeated or forged notice must not hold back later states for good.
+#[tokio::test]
+async fn one_wrong_notice_does_not_block_an_order() {
+    // The first lookup never sees the 4 shares of the notice.
+    let server = lagging(&[("0", "4"), ("0", "4"), ("0", "4"), ("0", "4"), ("1", "3")]).await;
+    let client = client(&server);
+    let serve = async {
+        let mut socket = server.accept().await;
+        confirm(&mut socket, 1).await;
+        socket.send(notice(&[])).await;
+        socket
+    };
+    let (events, mut socket) = tokio::join!(client.order_events(), serve);
+    let mut events = events.unwrap();
+    assert!(matches!(next(&mut events).await, OrderEvent::Fill(_)));
+    assert_eq!(
+        next(&mut events).await,
+        OrderEvent::Gap(GapReason::Unresolved)
+    );
+    socket.send(notice(&[(9, "1")])).await;
+    assert!(matches!(next(&mut events).await, OrderEvent::Fill(_)));
+    let OrderEvent::Update(order) = next(&mut events).await else {
+        panic!("expected an update");
+    };
+    assert_eq!(order.status, OrderStatus::PartiallyFilled);
+}
+
+/// Only the answer to a request may set the key of the notices.
+#[tokio::test]
+async fn ignores_keys_that_were_not_requested() {
+    let server = server().await;
+    let client = client(&server);
+    let serve = async {
+        let mut socket = server.accept().await;
+        confirm(&mut socket, 1).await;
+        let forged = json!({
+            "header": {"tr_id": "H0STCNI0", "tr_key": "user", "encrypt": "N"},
+            "body": {"rt_cd": "0", "msg_cd": "OPSP0000", "msg1": "message",
+                "output": {"iv": "0000000000000000", "key": "0".repeat(32)}},
+        });
+        socket.send(forged.to_string()).await;
+        socket.send(notice(&[])).await;
+        socket
+    };
+    let (events, _socket) = tokio::join!(client.order_events(), serve);
+    let event = next(&mut events.unwrap()).await;
+    assert!(matches!(event, OrderEvent::Fill(_)), "{event:?}");
+}

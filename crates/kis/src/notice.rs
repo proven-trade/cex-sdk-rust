@@ -6,6 +6,7 @@ use std::fmt;
 use aes::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cex_core::{Fill, Order, OrderRef, OrderStatus, Price, Qty, Side};
+use rust_decimal::Decimal;
 use serde::Deserialize;
 
 use crate::client::{Account, Kis};
@@ -38,6 +39,13 @@ impl Cipher {
     }
 }
 
+/// Reads a price or quantity. The connection is not protected, so anything can
+/// arrive, and sums of values without a limit could overflow.
+fn positive(text: &str) -> Option<Decimal> {
+    let value: Decimal = text.parse().ok()?;
+    (value > Decimal::ZERO && value < Decimal::from(1_000_000_000_000_i64)).then_some(value)
+}
+
 #[derive(Clone)]
 struct Execution {
     price: Price,
@@ -52,6 +60,12 @@ pub(crate) struct Known {
 }
 
 impl Known {
+    /// Forgets an order that the history does not confirm. A repeated or forged
+    /// notice must not hold back its later states.
+    pub(crate) fn forget(&mut self, number: &str) {
+        self.orders.remove(number);
+    }
+
     pub(crate) fn about(&self, number: &str) -> Least {
         self.orders.get(number).copied().unwrap_or_default()
     }
@@ -109,8 +123,8 @@ impl Notice {
         let field = |index: usize| record.get(index).map(|field| field.trim());
         let execution = if field(13)? == "2" {
             Some(Execution {
-                qty: Qty::new(field(9)?.parse().ok()?),
-                price: Price::new(field(10)?.parse().ok()?),
+                qty: Qty::new(positive(field(9)?)?),
+                price: Price::new(positive(field(10)?)?),
             })
         } else {
             None
@@ -124,10 +138,10 @@ impl Notice {
             (_, "2") if changes => original.clone(),
             _ => None,
         };
-        let order_qty = field(16).and_then(|qty| qty.parse().ok()).map(Qty::new);
+        let order_qty = field(16).and_then(positive).map(Qty::new);
         Some(Self {
             date,
-            order_qty: order_qty.filter(|qty| *qty > Qty::ZERO),
+            order_qty,
             ended,
             account: field(1)?.to_owned(),
             number,
