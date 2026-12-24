@@ -58,3 +58,39 @@ pub async fn candles(
     .await?;
     rows(&v)?.iter().map(kline).collect()
 }
+
+mod fills;
+mod orders;
+mod signed;
+
+/// Marker for API v3 trading clients.
+pub enum Signed {}
+
+/// The two venues differ in order types, headers, identifiers and errors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// Binance global spot API.
+    Binance,
+    /// MEXC spot API.
+    Mexc,
+}
+
+/// An exchange supporting HMAC-authenticated API v3 operations.
+pub trait Trading: crate::Exchange {
+    /// Wire protocol used by the signed endpoints.
+    const API: Protocol;
+}
+
+/// Parses an optional nonnegative filter. A zero boundary disables that filter.
+pub fn boundary<T: std::str::FromStr + PartialOrd + Default>(
+    v: &serde_json::Value,
+) -> Result<Option<T>, Error> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let n = num::<T>(v)?;
+    if n < T::default() {
+        return Err(invalid());
+    }
+    Ok((n > T::default()).then_some(n))
+}

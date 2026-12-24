@@ -33,7 +33,7 @@ pub use outcome::{
     CancelAccepted, Lookup, MatchBasis, OrderAck, OrderTicket, PreparedOrder, Rejection,
     SubmitOutcome, TicketAction,
 };
-pub use spot::SpotInstrument;
+pub use spot::{SpotInstrument, SpotLimits};
 pub use venue::{
     AccountRead, InstrumentCatalog, MarginMode, MarketChannel, MarketData, MarketStream,
     OrderAmend, OrderEntry, OrderEvents, OrderQuery, PerpSettings, PositionRead, SessionState,

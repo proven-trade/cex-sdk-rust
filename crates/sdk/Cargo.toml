@@ -109,5 +109,9 @@ required-features = ["ls", "dbsec"]
 name = "won"
 required-features = ["upbit", "bithumb"]
 
+[[test]]
+name = "spot_v3"
+required-features = ["binance-spot", "mexc"]
+
 [lints]
 workspace = true

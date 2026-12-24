@@ -59,6 +59,9 @@ impl Protocol {
             pair.step = Some("0.00000001".parse().unwrap());
             pair.ticks = Some(self.ticks());
             pair.min_notional = Some(Money::new(5000.into()));
+            if self == Self::Bithumb {
+                pair.limits.max_notional = Some(Money::new(5_000_000_000_u64.into()));
+            }
         }
         pair
     }

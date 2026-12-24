@@ -1,9 +1,27 @@
 //! Spot products and published lot rules.
 
 use crate::{
-    Instrument, InstrumentId, Money, OrderKind, Price, Qty, Rounding, TickTable, Timestamp,
+    Instrument, InstrumentId, Money, OrderKind, Price, Qty, Rounding, Side, TickTable, Timestamp,
     ValidationError, is_multiple, quantize,
 };
+
+/// Static constraints on limit orders. The matching engine may apply additional
+/// filters based on recent prices, account state and active orders.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpotLimits {
+    /// Smallest permitted price.
+    pub min_price: Option<Price>,
+    /// Largest permitted price.
+    pub max_price: Option<Price>,
+    /// Maximum base quantity for one limit order.
+    pub max_qty: Option<Qty>,
+    /// Maximum order value in quote currency.
+    pub max_notional: Option<Money>,
+    /// Restrict order entry to this side if the market is one-sided.
+    pub only_side: Option<Side>,
+    /// Whether limit orders have been explicitly disabled for this pair.
+    pub disabled: bool,
+}
 
 /// A spot pair, with quantity expressed in units of the base currency.
 /// Missing rules are unknown, never a license to submit an arbitrary order.
@@ -23,6 +41,8 @@ pub struct SpotInstrument {
     pub min_qty: Option<Qty>,
     /// Minimum order value in quote currency.
     pub min_notional: Option<Money>,
+    /// Additional price, quantity and side restrictions for limit orders.
+    pub limits: SpotLimits,
     /// Time of the catalog fetch.
     pub updated_at: Timestamp,
 }
@@ -51,6 +71,21 @@ impl Instrument for SpotInstrument {
             if price <= Price::ZERO {
                 return Err(ValidationError::NonPositivePrice);
             }
+            if self.limits.disabled {
+                return Err(ValidationError::Halted);
+            }
+            if self.limits.max_qty.is_some_and(|max| qty > max) {
+                return Err(ValidationError::Other(
+                    "quantity exceeds the spot lot limit".into(),
+                ));
+            }
+            if self.limits.min_price.is_some_and(|min| price < min)
+                || self.limits.max_price.is_some_and(|max| price > max)
+            {
+                return Err(ValidationError::Other(
+                    "price outside the spot price range".into(),
+                ));
+            }
             let ticks = self
                 .ticks
                 .as_ref()
@@ -63,6 +98,15 @@ impl Instrument for SpotInstrument {
                 .get()
                 .checked_mul(qty.get())
                 .ok_or_else(|| ValidationError::Other("spot order value overflow".into()))?;
+            if self
+                .limits
+                .max_notional
+                .is_some_and(|max| value > max.get())
+            {
+                return Err(ValidationError::Other(
+                    "order value exceeds the spot notional limit".into(),
+                ));
+            }
             if let Some(min) = self.min_notional
                 && value < min.get()
             {
@@ -101,6 +145,7 @@ mod tests {
             step: Some("0.001".parse().unwrap()),
             min_qty: Some("0.01".parse().unwrap()),
             min_notional: Some("5".parse().unwrap()),
+            limits: SpotLimits::default(),
             updated_at: Timestamp(0),
         }
     }

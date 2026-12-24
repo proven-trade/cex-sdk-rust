@@ -1,15 +1,18 @@
 //! Mexc spot markets.
 
 use cex_core::*;
-pub use cex_spot::Config;
 use cex_spot::v3;
 use cex_spot::{Client, Exchange, Transport, wire::*};
+pub use cex_spot::{Config, Credentials};
 use serde_json::Value;
 
-/// Public spot market client.
-pub type Spot = Client<Api>;
+/// Spot market client with optional account and order access.
+pub type Spot = Client<Api, v3::Signed>;
 /// Exchange-specific REST format.
 pub struct Api;
+impl v3::Trading for Api {
+    const API: v3::Protocol = v3::Protocol::Mexc;
+}
 impl Exchange for Api {
     const ID: &'static str = "mexc-spot";
     const URL: &'static str = "https://api.mexc.com";
@@ -30,6 +33,19 @@ impl Exchange for Api {
                 )?;
                 p.min_notional = Some(num(&a["quoteAmountPrecision"])?);
                 p.min_qty = Some(num(&a["baseSizePrecision"])?);
+                p.limits.max_notional = v3::boundary(&a["maxQuoteAmount"])?;
+                match num::<u8>(&a["tradeSideType"]) {
+                    Ok(1) => (),
+                    Ok(2) => p.limits.only_side = Some(Side::Buy),
+                    Ok(3) => p.limits.only_side = Some(Side::Sell),
+                    _ => p.limits.disabled = true,
+                }
+                if a["orderTypes"]
+                    .as_array()
+                    .is_some_and(|types| !types.iter().any(|t| t == "LIMIT"))
+                {
+                    p.limits.disabled = true;
+                }
                 rules(
                     p,
                     Price::new(unit(&a["quotePrecision"])?),

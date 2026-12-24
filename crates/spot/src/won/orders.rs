@@ -1,6 +1,10 @@
 //! Cash-only KRW limit orders. A client identifier is allocated before sending.
 use super::{Krw, Protocol};
-use crate::{Client, wire::*};
+use crate::{
+    Client,
+    auth::{action, balances, effect, safe_id, validation},
+    wire::*,
+};
 use cex_core::*;
 use cex_runtime::{Failure, Priority, outcome};
 use serde_json::Value;
@@ -27,33 +31,6 @@ impl Protocol {
     }
 }
 
-fn validation() -> Error {
-    Error::new(
-        ErrorKind::Validation,
-        "invalid KRW order, reference or account",
-    )
-}
-fn safe_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-}
-fn action(r: &OrderRequest<()>) -> TicketAction {
-    TicketAction::Place {
-        side: r.side,
-        kind: r.kind,
-        qty: r.qty,
-        venue_kind: None,
-    }
-}
-fn effect(side: Side) -> PositionEffect {
-    match side {
-        Side::Buy => PositionEffect::Open,
-        Side::Sell => PositionEffect::Reduce,
-    }
-}
 fn direction(v: &Value) -> Result<Side, Error> {
     match v.as_str() {
         Some("bid") => Ok(Side::Buy),
@@ -70,10 +47,6 @@ fn client_id(v: &Value) -> Result<Option<ClientOrderId>, Error> {
 }
 
 impl<E: Krw> Client<E> {
-    fn scope(&self) -> Result<&str, Error> {
-        Ok(self.session()?.charge.key())
-    }
-
     fn validate_order(&self, id: &InstrumentId, r: &OrderRequest<()>) -> Result<Price, Error> {
         self.validate(id, 1)?;
         let base = id
@@ -99,33 +72,7 @@ impl<E: Krw> Client<E> {
             .ok_or_else(|| Error::unsupported("only KRW limit orders are supported"))?;
         let p = E::API.apply(self.inner.pair(&id.code, base, "KRW")?);
         p.check(&r.kind, r.qty, self.inner.now())?;
-        if E::API == Protocol::Bithumb
-            && price
-                .get()
-                .checked_mul(r.qty.get())
-                .is_none_or(|v| v > 5_000_000_000_u64.into())
-        {
-            return Err(validation());
-        }
         Ok(price)
-    }
-
-    fn reference(&self, id: &InstrumentId, number: &str) -> Result<OrderRef, Error> {
-        if !safe_id(number) {
-            return Err(invalid());
-        }
-        Ok(OrderRef {
-            instrument: id.clone(),
-            order_id: OrderId::new(number),
-            routing: Some(self.scope()?.into()),
-        })
-    }
-    fn verify(&self, order: &OrderRef) -> Result<(), Error> {
-        self.validate(&order.instrument, 1)?;
-        if !safe_id(order.order_id.as_str()) || order.routing.as_deref() != Some(self.scope()?) {
-            return Err(validation());
-        }
-        Ok(())
     }
 
     async fn send_order(&self, t: &OrderTicket, r: &OrderRequest<()>) -> Result<OrderAck, Failure> {
@@ -472,29 +419,7 @@ impl<E: Krw> OrderEntry for Client<E> {
 impl<E: Krw> AccountRead for Client<E> {
     async fn balances(&self) -> Result<Vec<Balance>, Error> {
         let v = self.read("/v1/accounts", &[]).await?;
-        let mut assets = std::collections::HashSet::new();
-        rows(&v)?
-            .iter()
-            .map(|a| {
-                let asset = text(&a["currency"])?;
-                let available: Money = num(&a["balance"])?;
-                let locked: Money = num(&a["locked"])?;
-                if !assets.insert(asset) || available < Money::ZERO || locked < Money::ZERO {
-                    return Err(invalid());
-                }
-                let total = Money::new(
-                    available
-                        .get()
-                        .checked_add(locked.get())
-                        .ok_or_else(invalid)?,
-                );
-                Ok(Balance {
-                    asset: asset.into(),
-                    total,
-                    available,
-                })
-            })
-            .collect()
+        balances(&v, "currency", "balance")
     }
     async fn buying_power(&self, id: &InstrumentId) -> Result<Money, Error> {
         self.validate(id, 1)?;

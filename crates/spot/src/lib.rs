@@ -77,12 +77,13 @@ pub trait Exchange: Send + Sync + 'static {
 }
 
 /// Spot client. Clones share the same connection pool and rate limits.
-pub struct Client<E> {
+/// The optional protocol marker selects the authenticated API at compile time.
+pub struct Client<E, P = ()> {
     inner: Arc<Transport>,
     auth: Option<Arc<auth::Session>>,
-    exchange: PhantomData<E>,
+    exchange: PhantomData<(E, fn() -> P)>,
 }
-impl<E> Clone for Client<E> {
+impl<E, P> Clone for Client<E, P> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
@@ -122,6 +123,7 @@ impl Transport {
             step: None,
             min_qty: None,
             min_notional: None,
+            limits: SpotLimits::default(),
             updated_at: self.now(),
         })
     }
@@ -162,7 +164,7 @@ impl Transport {
     }
 }
 
-impl<E: Exchange> Client<E> {
+impl<E: Exchange, P> Client<E, P> {
     /// Connects to the public API without a key.
     pub fn new(config: Config) -> Result<Self, Error> {
         Self::with_limiter(config, Arc::new(Limiter::new()))
@@ -219,14 +221,14 @@ impl<E: Exchange> Client<E> {
         Ok(())
     }
 }
-impl<E: Exchange> Venue for Client<E> {
+impl<E: Exchange, P> Venue for Client<E, P> {
     type Instrument = SpotInstrument;
     type OrderOptions = ();
     fn id(&self) -> VenueId {
         self.inner.venue.clone()
     }
 }
-impl<E: Exchange> InstrumentCatalog for Client<E> {
+impl<E: Exchange, P> InstrumentCatalog for Client<E, P> {
     async fn instruments(&self) -> Result<Vec<SpotInstrument>, Error> {
         E::catalog(&self.inner).await
     }
@@ -239,7 +241,7 @@ impl<E: Exchange> InstrumentCatalog for Client<E> {
             .ok_or_else(|| Error::new(ErrorKind::NotFound, "unknown spot market"))
     }
 }
-impl<E: Exchange> MarketData for Client<E> {
+impl<E: Exchange, P> MarketData for Client<E, P> {
     async fn ticker(&self, id: &InstrumentId) -> Result<Ticker, Error> {
         self.validate(id, 1)?;
         let result = E::ticker(&self.inner, id).await?;

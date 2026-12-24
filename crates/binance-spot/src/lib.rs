@@ -1,15 +1,18 @@
 //! Binance spot markets.
 
 use cex_core::*;
-pub use cex_spot::Config;
 use cex_spot::v3;
 use cex_spot::{Client, Exchange, Transport, wire::*};
+pub use cex_spot::{Config, Credentials};
 use serde_json::Value;
 
-/// Public spot market client.
-pub type Spot = Client<Api>;
+/// Spot market client with optional account and order access.
+pub type Spot = Client<Api, v3::Signed>;
 /// Exchange-specific REST format.
 pub struct Api;
+impl v3::Trading for Api {
+    const API: v3::Protocol = v3::Protocol::Binance;
+}
 impl Exchange for Api {
     const ID: &'static str = "binance-spot";
     const URL: &'static str = "https://api.binance.com";
@@ -37,6 +40,16 @@ impl Exchange for Api {
                 let find = |key: &str| filters.iter().find(|f| f["filterType"] == key);
                 let lot = find("LOT_SIZE").ok_or_else(invalid)?;
                 let price = find("PRICE_FILTER").ok_or_else(invalid)?;
+                p.limits.min_price = v3::boundary(&price["minPrice"])?;
+                p.limits.max_price = v3::boundary(&price["maxPrice"])?;
+                p.limits.max_qty = v3::boundary(&lot["maxQty"])?;
+                p.limits.max_notional = match find("NOTIONAL") {
+                    Some(filter) => v3::boundary(&filter["maxNotional"])?,
+                    None => None,
+                };
+                p.limits.disabled = a["orderTypes"]
+                    .as_array()
+                    .is_some_and(|types| !types.iter().any(|t| t == "LIMIT"));
                 p.min_qty = Some(num(&lot["minQty"])?);
                 p.min_notional = find("NOTIONAL")
                     .or_else(|| find("MIN_NOTIONAL"))

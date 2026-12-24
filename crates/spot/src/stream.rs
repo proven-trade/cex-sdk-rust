@@ -219,7 +219,7 @@ impl<E: Streaming> WsHandler for Handler<E> {
     }
 }
 
-impl<E: Streaming> MarketStream for Client<E> {
+impl<E: Streaming, P> MarketStream for Client<E, P> {
     async fn market_events(
         &self,
         ids: &[InstrumentId],

@@ -9,7 +9,7 @@
 | 키움증권 | 국내 주식·ETF | `cex-kiwoom` | `kiwoom` |
 | LS증권 | KRX 주식·ETF | `cex-ls` | `ls` |
 | DB금융투자(DB증권) | KRX 주식·ETF | `cex-dbsec` | `dbsec` |
-| [암호화폐 거래소 15곳](#현물-시세) | 현물 공개 시세·실시간 구독, 업비트·빗썸 원화 주문 | `cex-spot` 공통 코드와 기관별 crate | 아래 표 참고 |
+| [암호화폐 거래소 15곳](#현물-시세) | 현물 공개 시세·실시간 구독, 4곳의 지정가 주문 | `cex-spot` 공통 코드와 기관별 crate | 아래 표 참고 |
 
 기관마다 할 수 있는 일을 trait으로 구현한다. trait에 맞춰 쓴 코드는 그 기능이 있는 모든 기관에서 그대로 동작하고, 없는 기능(예: KIS의 레버리지)을 쓰면 컴파일되지 않는다.
 
@@ -39,7 +39,7 @@ async fn buy<V: OrderEntry>(venue: &V, instrument: &V::Instrument, price: Price,
 
 ## 현물 시세
 
-현물 15곳에서 `InstrumentCatalog`와 `MarketData`로 종목 목록, 현재가, 호가, 최근 체결, 캔들을 조회한다. API 키는 필요 없다. 업비트와 빗썸은 [원화 주문과 계좌 조회](#업비트빗썸-원화-주문)도 지원한다. 기존 Binance 선물은 `binance` 기능을 그대로 쓴다.
+현물 15곳에서 `InstrumentCatalog`와 `MarketData`로 종목 목록, 현재가, 호가, 최근 체결, 캔들을 조회한다. API 키는 필요 없다. [Binance 현물·MEXC](#binance-현물mexc-주문)와 [업비트·빗썸](#업비트빗썸-원화-주문)은 지정가 주문과 계좌 조회도 지원한다. 기존 Binance 선물은 `binance` 기능을 그대로 쓴다.
 
 | 기관 | feature | 클라이언트 | 예시 코드 |
 |---|---|---|---|
@@ -93,6 +93,27 @@ async fn live() -> Result<EventStream<MarketEvent>, Error> {
 - Bybit·Kraken·Coinbase는 최우선 매수·매도 호가를 제공한다. Coinbase의 호가는 `ticker`가 갱신될 때 수신한다.
 - Binance·Bitget·OKX·Gate.io·KuCoin·MEXC는 5단계, Crypto.com은 10단계다. 나머지 거래소는 각 채널의 기본 깊이를 쓴다.
 - Kraken은 REST 종목 목록으로 WebSocket용 코드를 찾는다. HTX의 gzip과 MEXC의 Protobuf 메시지는 어댑터에서 해석한다.
+
+## Binance 현물·MEXC 주문
+
+`binance_spot::Spot`과 `mexc::Spot`은 `AccountRead`, `OrderEntry`, `OrderQuery`를 지원한다. 기본 REST 주소는 **실거래 서버**다. 아래 코드는 HMAC API 키로 미체결 주문만 조회한다.
+
+```rust
+use cex_sdk::{Error, InstrumentCatalog, Order, OrderQuery, binance_spot};
+
+async fn pending(key: String, secret: String) -> Result<Vec<Order>, Error> {
+    let keys = binance_spot::Credentials::new(key, secret);
+    let client = binance_spot::Spot::authenticated(Default::default(), keys)?;
+    let pair = client.instrument("BTCUSDT").await?;
+    client.open_orders(Some(&pair.id)).await
+}
+```
+
+- MEXC는 위 코드의 `binance_spot`을 `mexc`로 바꾼다. 클라이언트를 복제하면 서버 시각 동기화와 호출 한도를 공유한다. `buying_power`는 종목 목록에서 확인한 결제 통화의 사용 가능 잔고다.
+- 주문은 코인 수량 기준 지정가다. 매수는 `Open`, 매도는 `Reduce`다. 두 거래소 모두 `Resting`과 `Gtc`를 받으며 Binance 현물은 `Ioc`와 `Fok`도 받는다. 시장가, 정정, 개인 실시간 이벤트는 지원하지 않는다.
+- `prepare`로 만든 티켓을 전송 전에 저장한다. 응답 유실 시 같은 계좌에서 `lookup`으로 확인한다. [Binance 주문 API](https://github.com/binance/binance-spot-api-docs/blob/master/rest-api.md)와 [MEXC 주문 API](https://www.mexc.com/api-docs/spot-v3/spot-account-trade/new-order)의 응답 필드가 다르다. MEXC는 접수 응답에 고객 주문 ID가 없을 수 있어 거래소 주문 번호와 주문 조건을 함께 확인한다.
+- `fills(&id, since)`는 시작 시각을 포함하며 체결 시각순으로 반환한다. SDK의 조회 범위는 Binance 최근 180일, MEXC 최근 30일이다. 응답이 한 페이지를 채우면 조회 구간을 나눠 다시 읽는다. 한 밀리초에 1,000건 이상이거나 요청이 512페이지를 초과하면 완전한 목록을 보장할 수 없어 오류를 반환한다. [MEXC 주문 조회](https://www.mexc.com/api-docs/spot-v3/spot-account-trade/query-order)는 최대 7일, [체결 이력](https://www.mexc.com/api-docs/spot-v3/spot-account-trade/account-trade-list)은 최근 한 달까지 제공한다.
+- `SpotInstrument.limits`에는 거래소가 공시한 지정가 범위, 최대 수량·금액과 매매 방향 제한이 담긴다. 종목을 직접 구조체로 만드는 기존 코드에는 `limits: Default::default()`를 추가한다. 주문에는 `instrument()`로 받은 최신 종목을 사용한다. 실시간 가격 변동에 따른 주문 제한은 거래소가 판단한다.
 
 ## 업비트·빗썸 원화 주문
 
@@ -155,11 +176,12 @@ async fn available(key: String, secret: String) -> Result<Money, Error> {
 
 | | 가짜 서버 | 실서버 |
 |---|:---:|:---:|
-| Binance 상품·시세·실시간 시세 | O | O |
-| Binance 서명 요청, 주문, 개인 이벤트 | O | 미확인 |
+| Binance 선물 상품·시세·실시간 시세 | O | O |
+| Binance 선물 서명 요청, 주문, 개인 이벤트 | O | 미확인 |
 | KIS 종목 목록 파일 | O | O |
 | KIS 토큰, 시세, 잔고, 주문, 실시간 | O | 미확인 |
 | 키움 전체 | O | 미확인 |
+| Binance 현물·MEXC 계좌·주문·체결 이력 | O | 미확인 |
 | 업비트·빗썸 계좌와 주문 | O | 미확인 |
 | 현물 15곳의 공개 WebSocket | 공통 재연결·오류 처리 | 예시 종목 15개의 호가·체결 |
 | 현물 15곳의 공개 REST | 현재가 전부, 나머지 일부 | 예시 종목 15개 |
