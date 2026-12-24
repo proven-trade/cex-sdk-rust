@@ -395,3 +395,98 @@ async fn missing_receipts_and_server_errors_are_unknown_and_never_retried() {
         );
     }
 }
+
+#[tokio::test]
+async fn prepared_cash_orders_cannot_move_between_accounts() {
+    async fn check<
+        V: OrderEntry<OrderOptions = (), Instrument = EquityInstrument> + InstrumentCatalog,
+    >(
+        first: V,
+        second: V,
+        server: &MockServer,
+    ) {
+        let stock = first.instrument("005930").await.unwrap();
+        let order = first
+            .prepare(
+                &stock,
+                OrderRequest::market(Side::Buy, PositionEffect::Open, "1".parse().unwrap()),
+            )
+            .unwrap();
+        let before = server.requests().len();
+        assert!(
+            matches!(second.submit(order).await, SubmitOutcome::NotSent(e) if e.kind == ErrorKind::Validation)
+        );
+        assert_eq!(before, server.requests().len());
+    }
+    for ls in [false, true] {
+        let server = MockServer::start(if ls { ls_reply } else { db_reply }).await;
+        let a = config(&server);
+        let mut b = a.clone();
+        b.credentials = ls::Credentials::new("different-key", "different-secret");
+        if ls {
+            check(ls::Ls::new(a).unwrap(), ls::Ls::new(b).unwrap(), &server).await;
+        } else {
+            check(
+                dbsec::DbSec::new(a).unwrap(),
+                dbsec::DbSec::new(b).unwrap(),
+                &server,
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn expired_db_tokens_refresh_once_for_reads_and_never_replay_a_write() {
+    let server = MockServer::start(move |r| {
+        if r.header("authorization") == Some("Bearer stale") || r.path.ends_with("/order") {
+            return Reply::new(403, r#"{"rsp_cd":"IGW00123"}"#);
+        }
+        db_reply(r)
+    })
+    .await;
+    let config = config(&server);
+    let name = format!("dbsec-paper-{}", config.credentials.fingerprint());
+    config
+        .store
+        .save(&name, &cex_krx::Token::new("stale", Timestamp(i64::MAX)))
+        .unwrap();
+    let client = dbsec::DbSec::new(config).unwrap();
+    let stock = client.instrument("005930").await.unwrap();
+    assert_eq!(server.requests_to("POST", TOKEN).len(), 1);
+    let order = OrderRequest::market(Side::Buy, PositionEffect::Open, "1".parse().unwrap());
+    assert!(matches!(
+        client.place(&stock, order).await,
+        SubmitOutcome::Unknown(_)
+    ));
+    // The session refuses to reissue a brand new token immediately.
+    assert_eq!(
+        client.ticker(&stock.id).await.unwrap_err().kind,
+        ErrorKind::Authentication
+    );
+    assert_eq!(server.requests_to("POST", TOKEN).len(), 1);
+    assert_eq!(
+        server
+            .requests_to("POST", "/api/v1/trading/kr-stock/order")
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn broker_auth_retries_are_bounded() {
+    let server = MockServer::start(|r| {
+        if r.path == TOKEN {
+            token()
+        } else {
+            Reply::new(401, "")
+        }
+    })
+    .await;
+    let client = ls::Ls::new(config(&server)).unwrap();
+    assert_eq!(
+        client.instrument("005930").await.unwrap_err().kind,
+        ErrorKind::Authentication
+    );
+    assert_eq!(server.requests_to("POST", TOKEN).len(), 1);
+}

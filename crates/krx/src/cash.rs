@@ -1,6 +1,7 @@
 //! Day orders at cash equity brokers with numeric order references and a
 //! current-day history. No history is carried over to a new trading date.
 
+use crate::token::Issuer;
 use crate::{
     Date, check_amendment, check_effect,
     history::{Change, Row, Rows},
@@ -67,7 +68,6 @@ fn today(client: &impl Broker) -> Date {
 /// Reference for the day a number was assigned. The app key fingerprint keeps
 /// a second account's order with the same number out of reach.
 pub fn reference(session: &Session, id: &InstrumentId, day: Date, number: u64) -> OrderRef {
-    use crate::token::Issuer;
     OrderRef {
         instrument: id.clone(),
         order_id: OrderId::new(number.to_string()),
@@ -122,7 +122,7 @@ pub fn prepare(
             venue_kind: None,
         },
     };
-    Ok(PreparedOrder::new(ticket, request))
+    Ok(PreparedOrder::new(ticket, request).scoped(client.session().tokens().name()))
 }
 
 async fn send(
@@ -152,6 +152,9 @@ async fn send(
 
 /// Consumes an order once. A prepared order must still match its ticket.
 pub async fn submit(client: &impl Broker, prepared: PreparedOrder<()>) -> SubmitOutcome<OrderAck> {
+    if !prepared.belongs_to(client.session().tokens().name()) {
+        return SubmitOutcome::NotSent(validation());
+    }
     let (ticket, request) = prepared.into_parts();
     let result = async {
         client

@@ -143,33 +143,57 @@ impl Session {
         body: &Value,
     ) -> Result<Response, Error> {
         let deadline = Instant::now() + self.0.timeout.min(Duration::from_secs(86400));
-        let token = token::current(self, deadline).await?;
         let body = body.to_string();
-        let build = || {
-            let mut request = Request::post(format!("{}{path}", self.0.rest))
-                .header("content-type", "application/json; charset=UTF-8")
-                .header("authorization", format!("Bearer {}", token.expose()));
-            for &(key, value) in headers {
-                request = request.header(key, value)
+        let mut refreshed = false;
+        loop {
+            let token = token::current(self, deadline).await?;
+            let build = || {
+                let mut request = Request::post(format!("{}{path}", self.0.rest))
+                    .header("content-type", "application/json; charset=UTF-8")
+                    .header("authorization", format!("Bearer {}", token.expose()));
+                for &(key, value) in headers {
+                    request = request.header(key, value)
+                }
+                Ok(request.body(body.clone()))
+            };
+            let resp = self
+                .0
+                .executor
+                .query(
+                    &[self.charge(group, rate)],
+                    Priority::Query,
+                    deadline.saturating_duration_since(Instant::now()),
+                    build,
+                )
+                .await?;
+            correct_clock(&self.0.clock, &resp);
+            if token_rejected(&resp) {
+                self.tokens().reject(&token);
+                if refreshed {
+                    return Err(Error::new(
+                        ErrorKind::Authentication,
+                        "broker refused a fresh access token",
+                    ));
+                }
+                refreshed = true;
+                continue;
             }
-            Ok(request.body(body.clone()))
-        };
-        let resp = self
-            .0
-            .executor
-            .query(
-                &[self.charge(group, rate)],
-                Priority::Query,
-                deadline.saturating_duration_since(Instant::now()),
-                build,
-            )
-            .await?;
-        correct_clock(&self.0.clock, &resp);
-        if resp.status == 401 {
-            self.tokens().reject(&token)
+            return check_status(resp);
         }
-        check_status(resp)
     }
+}
+
+// DB returns expired/invalid token codes on both 400 and 403. A normal
+// permission error must not cause a token refresh.
+fn token_rejected(resp: &Response) -> bool {
+    resp.status == 401
+        || (matches!(resp.status, 400 | 403)
+            && serde_json::from_slice::<Value>(&resp.body).is_ok_and(|v| {
+                matches!(
+                    v["rsp_cd"].as_str(),
+                    Some("IGW00121" | "IGW00122" | "IGW00123")
+                )
+            }))
 }
 
 fn check_status(resp: Response) -> Result<Response, Error> {
@@ -279,7 +303,7 @@ impl Session {
                 build,
             )
             .await?;
-        if response.status == 401 {
+        if token_rejected(&response) {
             self.tokens().reject(&token)
         }
         let resp = check_status(response).map_err(Failure::Unknown)?;

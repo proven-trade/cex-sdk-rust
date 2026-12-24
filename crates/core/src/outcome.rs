@@ -128,12 +128,29 @@ impl OrderTicket {
 pub struct PreparedOrder<O> {
     ticket: OrderTicket,
     request: OrderRequest<O>,
+    scope: Option<String>,
 }
 
 impl<O> PreparedOrder<O> {
     /// Joins a validated request with its ticket. Called by adapters.
     pub fn new(ticket: OrderTicket, request: OrderRequest<O>) -> Self {
-        Self { ticket, request }
+        Self {
+            ticket,
+            request,
+            scope: None,
+        }
+    }
+
+    /// Associates the prepared request with an adapter's non-secret account
+    /// fingerprint. This is local metadata, never sent to the venue.
+    pub fn scoped(mut self, scope: &str) -> Self {
+        self.scope = Some(scope.to_owned());
+        self
+    }
+
+    /// Checks the original account before consuming this request.
+    pub fn belongs_to(&self, scope: &str) -> bool {
+        self.scope.as_deref() == Some(scope)
     }
 
     /// Returns the ticket, which can be stored before submission.
