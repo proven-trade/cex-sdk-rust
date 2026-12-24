@@ -287,3 +287,47 @@ impl Rows {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use cex_core::{InstrumentId, OrderId, VenueId};
+
+    use super::*;
+
+    #[test]
+    fn knows_what_is_on_the_book() {
+        let today = Date::parse("20261224").unwrap();
+        let row = |date: Date, change: Change, rest: &str| Row {
+            number: "1".into(),
+            date,
+            reference: OrderRef {
+                instrument: InstrumentId::new(VenueId::new("test"), "005930"),
+                order_id: OrderId::new("1"),
+                routing: None,
+            },
+            original: None,
+            change,
+            side: Side::Buy,
+            kind: None,
+            tif: None,
+            venue_kind: String::new(),
+            price: Price::ZERO,
+            average: None,
+            qty: "3".parse().unwrap(),
+            filled: Qty::ZERO,
+            canceled: Qty::ZERO,
+            rejected: Qty::ZERO,
+            rest: rest.parse().unwrap(),
+            time: None,
+        };
+        for (date, change, rest, expected) in [
+            (today, Change::None, "3", true),
+            (today, Change::Amends, "1", true),
+            (today, Change::None, "0", false),
+            (today, Change::Cancels, "3", false),
+            (today.plus(-1), Change::None, "3", false),
+        ] {
+            assert_eq!(row(date, change, rest).rests(today), expected);
+        }
+    }
+}

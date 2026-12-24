@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use cex_core::{
     ErrorKind, EventStream, GapReason, InstrumentId, MarketChannel, MarketEvent, MarketStream,
-    OrderEntry, OrderEvent, OrderEvents, OrderRequest, OrderStatus, PositionEffect, Side,
-    SubmitOutcome,
+    OrderEntry, OrderEvent, OrderEvents, OrderQuery, OrderRequest, OrderStatus, PositionEffect,
+    Side, SubmitOutcome,
 };
 use cex_kiwoom::{Environment, Kiwoom};
 use cex_testkit::mock::{MockServer, MockSocket, Reply};
@@ -452,10 +452,7 @@ async fn reports_fills_and_updates() {
 #[tokio::test]
 async fn reports_the_order_that_was_canceled() {
     let (_broker, client, mut events, mut socket) = watched().await;
-    let open = {
-        use cex_core::OrderQuery;
-        client.open_orders(None).await.unwrap().remove(0)
-    };
+    let open = { client.open_orders(None).await.unwrap().remove(0) };
     assert!(matches!(
         client.cancel(&open.reference).await,
         SubmitOutcome::Accepted(_)
@@ -516,4 +513,58 @@ async fn a_failed_token_request_ends_the_wait() {
         (error.kind, error.venue_code.as_deref()),
         (ErrorKind::Authentication, Some("8001"))
     );
+}
+
+/// A notice can be faster than the history.
+#[tokio::test]
+async fn waits_until_the_history_has_caught_up() {
+    let (_broker, client, mut events, mut socket) = watched().await;
+    let open = client.open_orders(None).await.unwrap().remove(0);
+    let change = [
+        ("9203", "0000002"),
+        ("904", "0000001"),
+        ("905", "매수취소"),
+        ("913", "확인"),
+    ];
+    socket.send(notice(&change)).await;
+    let early = timeout(Duration::from_millis(200), events.next()).await;
+    assert!(early.is_err(), "reported an old state: {early:?}");
+    let canceled = client.cancel(&open.reference).await;
+    assert!(matches!(canceled, SubmitOutcome::Accepted(_)));
+    let OrderEvent::Update(order) = next(&mut events).await else {
+        panic!("expected an update");
+    };
+    assert_eq!(order.status, OrderStatus::Canceled);
+}
+
+/// The answer to a request that was given up must not confirm a later one for
+/// the same product.
+#[tokio::test]
+async fn does_not_mistake_an_old_answer() {
+    let server = server().await;
+    let client = client(&server);
+    let serve = async {
+        let mut socket = login(&server).await;
+        confirm(&mut socket, "0B:005930").await;
+        socket
+    };
+    let (first, mut socket) = tokio::join!(trades(&client, &["005930"]), serve);
+    let _first = first.unwrap();
+    let given_up = timeout(Duration::from_millis(100), trades(&client, &["000660"])).await;
+    assert!(given_up.is_err());
+    // Otherwise the new stream would simply take over the open request.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(registration(&mut socket, "REG").await, "0B:000660");
+    let mut again = Box::pin(trades(&client, &["000660"]));
+    let pending = timeout(Duration::from_millis(100), &mut again).await;
+    assert!(pending.is_err());
+    answer(&mut socket, "REG", 0).await;
+    assert_eq!(registration(&mut socket, "REMOVE").await, "0B:000660");
+    let early = timeout(Duration::from_millis(100), &mut again).await;
+    assert!(early.is_err(), "the product is about to be removed");
+    answer(&mut socket, "REMOVE", 0).await;
+    let (again, ()) = tokio::join!(again, confirm(&mut socket, "0B:000660"));
+    let mut again = again.unwrap();
+    socket.send(trade("000660", "+3")).await;
+    assert_eq!(price(next(&mut again).await), "3");
 }
