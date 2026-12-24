@@ -15,7 +15,13 @@
 
 ## 2. crate 만들기
 
-`crates/<기관>`에 만들고 `cex-core`와 `cex-runtime`에만 의존한다. 다른 기관의 crate에는 의존하지 않는다. 국내 증권사는 `cex-krx`도 쓴다.
+`crates/<기관>`에 만들고 `cex-core`와 `cex-runtime`에만 의존한다. 다른 기관의 crate에는 의존하지 않는다. 국내 증권사는 `cex-krx`, 현물 거래소는 `cex-spot`도 쓴다.
+
+현물의 경우 `crates/coinone`처럼 REST 경로와 응답 변환을 `Exchange`에 구현한다. `cex_spot::Client`가 종목 코드 검증, 호출 제한, 호가 정렬과 캔들 시각 처리를 맡는다. 가격·수량 단위가 공개되지 않은 마켓은 해당 필드를 `None`으로 유지한다.
+
+실시간 호가가 스냅샷이면 `cex_spot::stream::Streaming`을 구현한다. 구독 성공 응답을 종목과 채널별로 확인하거나 첫 스냅샷으로 확인한다. 호가 변경분만 보내는 거래소는 먼저 시퀀스와 누락을 검사해 전체 호가를 복원해야 한다. `Feed::book`에 부분 변경분을 넣으면 나머지 호가가 사라진다.
+
+LS·DB처럼 OAuth 인증과 당일 주문번호를 쓰는 국내 증권사는 `cex_krx::rest::Session`과 `cex_krx::cash::Broker`를 참고한다. 조회용 `query`는 통신 오류 시 재시도하므로 주문·정정·취소에는 반드시 `mutate`를 쓴다.
 
 | 필요한 것 | `cex-runtime`에서 쓸 것 |
 |---|---|
@@ -55,5 +61,7 @@
 - 접수 뒤 응답 유실: `Unknown`이 되고, `lookup`으로 찾아지며, 주문 요청은 한 번만 나간다
 - 재연결: `Disconnected` 뒤 다시 구독하고 `Reconnected`
 - `crates/sdk/tests/portable.rs`에 새 기관을 추가한다. 함수 본문을 고쳐야 한다면 추상화가 새는 것이다.
+
+현물 공개 시세는 `crates/sdk/examples/spot_quotes.rs`와 `crates/sdk/tests/spot_live.rs`의 실서버 검사에도 등록한다. 공개 테스트는 키를 읽지 않는다. 주문 계좌가 있는 경우에는 로컬 서버에서 계좌를 바꿔 전송할 때 네트워크 요청이 발생하지 않는지도 검사한다.
 
 마지막으로 테스트 환경에서 도는 예제를 `examples/`에 두고, `crates/sdk`에 feature를, README의 표에 검증 상태를 추가한다.

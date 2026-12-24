@@ -142,7 +142,9 @@ async fn available(key: String, secret: String) -> Result<Money, Error> {
 ## LS증권·DB금융투자 설정
 
 - **실전과 모의투자가 REST 주소를 공유한다. 실제 계좌는 앱키가 정한다.** `Environment::Paper`에는 반드시 모의투자 키를 넣는다. SDK의 환경 구분은 종목 ID, 주문 참조와 토큰 캐시를 분리하며, 실전 키를 모의투자 키로 바꾸지 않는다.
-- `ls::Ls`와 `dbsec::DbSec`은 종목·시세 조회, 보유 종목(`PositionRead`), KRX 현금 주문·취소(`OrderEntry`), 정정(`OrderAmend`)을 지원한다. 지정가·시장가를 당일 조건으로만 받는다. 신용, NXT, SOR, 실시간 구독, 예수금 및 개별 체결 이력 조회는 지원하지 않는다.
+- `ls::Ls`와 `dbsec::DbSec`은 종목·시세 조회, 보유 종목(`PositionRead`), KRX 현금 주문·취소(`OrderEntry`), 정정(`OrderAmend`)을 지원한다. 지정가·시장가를 당일 조건으로만 받는다. 신용, NXT, SOR, 실시간 구독 및 개별 체결 이력 조회는 지원하지 않는다.
+- LS는 `AccountRead`의 `balances()`에서 현재 예수금과 현금 주문 가능액을 반환한다. `buying_power(&id)`는 계좌 기준 현금 주문 가능액으로 종목별 추가 제한은 포함하지 않는다.
+- DB의 `deposit()`은 계좌 예수금을 반환한다. 현금 주문 가능액 조회에는 종목이 필요해 `cash_balance(&id)`와 `buying_power(&id)`를 별도 제공한다. `cash_buy_qty(&stock, price)`는 입력한 지정가에서 증거금률 100%로 매수 가능한 수량이다. [예수금 조회](https://github.com/DBsecurities/dbsec-open-api/blob/main/examples/kr_stock_order/kr_stock_inquire_deposit.py)와 [주문 가능 수량 조회](https://github.com/DBsecurities/dbsec-open-api/blob/main/examples/kr_stock_order/kr_stock_inquire_psbl_quantity.py)의 값은 구분해서 쓴다.
 - `order(&order_ref)`와 `open_orders(&instrument_id)`는 각 클라이언트에 있는 당일 조회 메서드다. 별도 체결 목록이 필요한 `OrderQuery`는 구현하지 않았다. 정정·취소 전 당일 잔량을 확인하며, 전일 주문이나 다른 앱키의 주문 참조는 거절한다. 주문을 준비한 앱키와 전송하는 앱키도 같아야 한다.
 - 응답이 불명확하면 `Unknown`이다. 같은 앱키로 당일에 `lookup`을 호출한다. 조회 오류나 `NotFound`만 보고 재주문하지 않는다. 종목 목록의 거래 정지 여부와 실계좌 주문 응답 코드는 실서버에서 확인하지 못했다.
 - 한 앱키에 클라이언트를 하나 생성하고 복제해 쓴다. 프로세스를 자주 다시 시작하면 `config.store`에 `FileStore`를 지정한다. 토큰 파일은 암호화하지 않으므로 별도의 보호된 디렉터리를 쓴다.
@@ -161,7 +163,7 @@ async fn available(key: String, secret: String) -> Result<Money, Error> {
 | 업비트·빗썸 계좌와 주문 | O | 미확인 |
 | 현물 15곳의 공개 WebSocket | 공통 재연결·오류 처리 | 예시 종목 15개의 호가·체결 |
 | 현물 15곳의 공개 REST | 현재가 전부, 나머지 일부 | 예시 종목 15개 |
-| LS·DB 종목·시세·보유 종목·주문·정정·취소·응답 유실 | O | 미확인 |
+| LS·DB 종목·시세·예수금·주문 가능액·보유 종목·주문·정정·취소·응답 유실 | O | 미확인 |
 
 [현물 예제](crates/sdk/examples/spot_quotes.rs)는 위 표의 종목마다 목록, 현재가, 호가, 최근 체결, 최신·이전 1분봉과 일봉을 조회한다. [증권사 예제](crates/sdk/examples/broker_quotes.rs)는 모의투자 키로 삼성전자 현재가만 조회한다. 두 예제 모두 주문을 보내지 않는다.
 

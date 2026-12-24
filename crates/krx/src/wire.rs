@@ -101,7 +101,7 @@ pub fn levels(
     Ok(result)
 }
 
-/// Normalizes a broker's KST YYYYMMDD and HHMMSS[fff] fields.
+/// Normalizes a broker's KST `YYYYMMDD` and `HHMMSS[fff]` fields.
 pub fn timestamp(
     date: &serde_json::Value,
     time: &serde_json::Value,

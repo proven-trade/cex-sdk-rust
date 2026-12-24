@@ -295,3 +295,46 @@ impl PositionRead for Ls {
     }
 }
 mod trade;
+
+impl Ls {
+    // Unlike the t-series queries, CSPAQ12200 uses numbered blocks.
+    async fn cash(&self) -> Result<Balance, Error> {
+        const TR: &str = "CSPAQ12200";
+        let response = self
+            .0
+            .query(
+                "/stock/accno",
+                TR,
+                1,
+                &[("tr_cd", TR), ("tr_cont", "N"), ("tr_cont_key", "0")],
+                &json!({"CSPAQ12200InBlock1":{"BalCreTp":"1"}}),
+            )
+            .await?;
+        let v: Value = decode(&response.body)?;
+        if v["rsp_cd"] != "00000" {
+            return Err(Error::new(ErrorKind::Venue, "LS cash query failed"));
+        }
+        if response.header("tr_cont") == Some("Y") {
+            return Err(invalid());
+        }
+        let data = &v["CSPAQ12200OutBlock2"];
+        Ok(Balance {
+            asset: "KRW".into(),
+            total: number(&data["Dps"])?,
+            available: number(&data["MnyOrdAbleAmt"])?,
+        })
+    }
+}
+impl AccountRead for Ls {
+    /// Current KRW deposit and cash available for orders, excluding collateral.
+    async fn balances(&self) -> Result<Vec<Balance>, Error> {
+        Ok(vec![self.cash().await?])
+    }
+
+    /// Account-wide cash order limit. The broker may impose additional
+    /// instrument-specific restrictions at submission.
+    async fn buying_power(&self, id: &InstrumentId) -> Result<Money, Error> {
+        self.0.check(id)?;
+        Ok(self.cash().await?.available)
+    }
+}

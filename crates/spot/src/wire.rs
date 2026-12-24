@@ -105,7 +105,7 @@ pub fn last(id: &InstrumentId, price: &Value, time: Option<Timestamp>) -> Result
         time,
     })
 }
-/// Order book with [price, size, ...] rows or objects.
+/// Order book with `[price, size, ...]` rows or objects.
 pub fn book(
     id: &InstrumentId,
     bids: &Value,
@@ -168,7 +168,7 @@ pub fn bar(start: Timestamp, [o, h, l, c, v]: [&Value; 5]) -> Result<Candle, Err
         volume: num(v)?,
     })
 }
-/// Common [milliseconds, open, high, low, close, volume] format.
+/// Common `[milliseconds, open, high, low, close, volume]` format.
 pub fn kline(a: &Value) -> Result<Candle, Error> {
     bar(ms(&a[0])?, [&a[1], &a[2], &a[3], &a[4], &a[5]])
 }

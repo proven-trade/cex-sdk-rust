@@ -490,3 +490,104 @@ async fn broker_auth_retries_are_bounded() {
     );
     assert_eq!(server.requests_to("POST", TOKEN).len(), 1);
 }
+
+#[tokio::test]
+async fn ls_cash_is_distinct_from_collateral_and_estimated_settlements() {
+    let server=MockServer::start(|r|{
+        if r.path==TOKEN{return token()}
+        assert_eq!(r.header("tr_cd"),Some("CSPAQ12200"));
+        assert_eq!(r.path,"/stock/accno");
+        assert_eq!(serde_json::from_str::<Value>(&r.body).unwrap(),json!({"CSPAQ12200InBlock1":{"BalCreTp":"1"}}));
+        ok(json!({"CSPAQ12200OutBlock2":{"MnyOrdAbleAmt":"4567","Dps":10000,"D2Dps":9988,"SubstOrdAbleAmt":2222}}))
+    }).await;
+    let client = ls::Ls::new(config(&server)).unwrap();
+    let foreign = InstrumentId::new(VenueId::new("ls"), "005930");
+    assert_eq!(
+        client.buying_power(&foreign).await.unwrap_err().kind,
+        ErrorKind::Validation
+    );
+    assert!(server.requests().is_empty());
+    let balance = client.balances().await.unwrap().remove(0);
+    assert_eq!(balance.asset, "KRW");
+    assert_eq!(balance.total.to_string(), "10000");
+    assert_eq!(balance.available.to_string(), "4567");
+    let id = InstrumentId::new(client.id(), "005930");
+    assert_eq!(client.buying_power(&id).await.unwrap(), balance.available);
+}
+
+#[tokio::test]
+async fn db_uses_the_requested_security_for_cash_and_full_margin_quantity() {
+    let server=MockServer::start(|r|{
+        if r.path==TOKEN{return token()}
+        let body:Value=serde_json::from_str(&r.body).unwrap();
+        match r.path.as_str(){
+            "/api/v1/trading/kr-stock/inquiry/acnt-deposit"=>{
+                assert_eq!(body,json!({"In":{}}));
+                ok(json!({"Out1":{"DpsBalAmt":1234567,"WthdwAbleAmt":7000}}))
+            }
+            "/api/v1/trading/kr-stock/inquiry/able-orderqty"=>{
+                let input=&body["In"];
+                assert_eq!(input["BnsTpCode"],"2");
+                assert_eq!(input["IsuNo"],"A005930");
+                let price=input["OrdPrc"].as_u64().unwrap();
+                assert!(price==0||price==70000);
+                ok(json!({"Out":{"Dps":"1234567","MnyOrdAbleAmt":400000,
+                    "SubstOrdAbleAmt":800000,"OrdAbleQty":45,"MgnRat100OrdAbleQty":if price==0{0}else{5}}}))
+            }
+            _=>db_reply(r)
+        }
+    }).await;
+    let client = dbsec::DbSec::new(config(&server)).unwrap();
+    let foreign = InstrumentId::new(VenueId::new("ls-paper"), "005930");
+    assert_eq!(
+        client.buying_power(&foreign).await.unwrap_err().kind,
+        ErrorKind::Validation
+    );
+    assert!(server.requests().is_empty());
+    let stock = client.instrument("005930").await.unwrap();
+    let cash = client.cash_balance(&stock.id).await.unwrap();
+    assert_eq!(cash.total, client.deposit().await.unwrap());
+    assert_eq!(cash.available.to_string(), "400000");
+    assert_eq!(
+        cash.available,
+        client.buying_power(&stock.id).await.unwrap()
+    );
+    assert!(
+        client
+            .cash_buy_qty(&stock, "70001".parse().unwrap())
+            .await
+            .is_err()
+    );
+    let qty = client
+        .cash_buy_qty(&stock, "70000".parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(qty.to_string(), "5");
+    assert_eq!(
+        server
+            .requests_to("POST", "/api/v1/trading/kr-stock/inquiry/able-orderqty")
+            .len(),
+        3
+    );
+    assert!(
+        server
+            .requests_to("POST", "/api/v1/trading/kr-stock/order")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn missing_cash_values_are_not_treated_as_zero() {
+    let server=MockServer::start(|r|if r.path==TOKEN {token()}else{
+        ok(json!({"Out":{"Dps":300},"Out1":{"WthdwAbleAmt":100},"CSPAQ12200OutBlock2":{"Dps":300}}))
+    }).await;
+    let ls = ls::Ls::new(config(&server)).unwrap();
+    let db = dbsec::DbSec::new(config(&server)).unwrap();
+    let id = InstrumentId::new(db.id(), "005930");
+    assert_eq!(ls.balances().await.unwrap_err().kind, ErrorKind::Decode);
+    assert_eq!(db.deposit().await.unwrap_err().kind, ErrorKind::Decode);
+    assert_eq!(
+        db.buying_power(&id).await.unwrap_err().kind,
+        ErrorKind::Decode
+    );
+}

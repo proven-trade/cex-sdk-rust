@@ -317,3 +317,73 @@ impl PositionRead for DbSec {
     }
 }
 mod trade;
+
+impl DbSec {
+    /// Current KRW deposit balance. The separately reported withdrawal
+    /// limit is not an order limit.
+    pub async fn deposit(&self) -> Result<Money, Error> {
+        let (v, next) = self
+            .page(
+                "/api/v1/trading/kr-stock/inquiry/acnt-deposit",
+                1,
+                &json!({}),
+                None,
+            )
+            .await?;
+        if next.is_some() {
+            return Err(invalid());
+        }
+        number(&v["Out1"]["DpsBalAmt"])
+    }
+
+    /// The cash buy simulation needs a stock code even for an account query.
+    /// With zero price DB chooses its own reference price.
+    async fn capacity(&self, id: &InstrumentId, price: u64) -> Result<Value, Error> {
+        self.0.check(id)?;
+        let input = json!({"BnsTpCode":"2","IsuNo":format!("A{}",id.code),"OrdPrc":price});
+        let (mut v, next) = self
+            .page(
+                "/api/v1/trading/kr-stock/inquiry/able-orderqty",
+                2,
+                &input,
+                None,
+            )
+            .await?;
+        if next.is_some() {
+            return Err(invalid());
+        }
+        Ok(v["Out"].take())
+    }
+
+    /// Cash deposit and cash available to buy this stock, excluding credit
+    /// and securities that could be pledged as collateral.
+    pub async fn cash_balance(&self, id: &InstrumentId) -> Result<Balance, Error> {
+        let v = self.capacity(id, 0).await?;
+        Ok(Balance {
+            asset: "KRW".into(),
+            total: number(&v["Dps"])?,
+            available: number(&v["MnyOrdAbleAmt"])?,
+        })
+    }
+
+    /// Cash available for new buy orders on this instrument.
+    pub async fn buying_power(&self, id: &InstrumentId) -> Result<Money, Error> {
+        Ok(self.cash_balance(id).await?.available)
+    }
+
+    /// Shares purchasable at the provided limit with 100 percent cash margin.
+    pub async fn cash_buy_qty(&self, stock: &EquityInstrument, price: Price) -> Result<Qty, Error> {
+        self.0.check(&stock.id)?;
+        stock.check(&OrderKind::Limit(price), stock.lot, self.0.time())?;
+        let limit = price
+            .get()
+            .try_into()
+            .map_err(|_| Error::new(ErrorKind::Validation, "invalid KRW limit price"))?;
+        let v = self.capacity(&stock.id, limit).await?;
+        let qty: Qty = number(&v["MgnRat100OrdAbleQty"])?;
+        if qty < Qty::ZERO || !is_multiple(qty.get(), stock.lot.get()) {
+            return Err(invalid());
+        }
+        Ok(qty)
+    }
+}
