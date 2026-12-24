@@ -232,6 +232,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cex-kiwoom"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "cex-krx",
+ "cex-runtime",
+ "cex-testkit",
+ "futures-util",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "cex-krx"
 version = "0.0.0"
 dependencies = [
