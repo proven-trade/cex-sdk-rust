@@ -250,6 +250,11 @@ async fn unclear_responses_are_unknown_and_recoverable() {
         Fault::RespondAfter(200, r#"{"rt_cd":"0","msg_cd":"OK","output":{}}"#),
         Fault::RespondAfter(500, r#"{"rt_cd":"1","msg1":"?"}"#),
         Fault::RespondAfter(502, "bad gateway"),
+        // A blank code says nothing, and an undocumented one of the gateway
+        // does not prove that the order went nowhere.
+        Fault::RespondAfter(500, r#"{"rt_cd":"1","msg_cd":" ","msg1":"?"}"#),
+        Fault::RespondAfter(200, r#"{"rt_cd":"1","msg_cd":"","msg1":"?"}"#),
+        Fault::RespondAfter(500, r#"{"rt_cd":"1","msg_cd":"EGW00999","msg1":"?"}"#),
         Fault::RespondAfter(
             500,
             r#"{"rt_cd":"1","msg_cd":"EGW00301","msg1":"직전 거래를 확인"}"#,

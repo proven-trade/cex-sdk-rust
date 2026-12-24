@@ -1,0 +1,409 @@
+//! Real-time data against a mock server.
+
+mod common;
+
+use std::time::Duration;
+
+use aes::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use cex_core::{
+    ErrorKind, EventStream, GapReason, InstrumentId, MarketChannel, MarketEvent, MarketStream,
+    OrderEvent, OrderEvents, OrderStatus, Side,
+};
+use cex_kis::{Environment, Kis};
+use cex_testkit::mock::{MockServer, MockSocket, Reply};
+use common::{config, ok, samsung, venue};
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use tokio::time::timeout;
+
+const KEY: &str = "abcdefghijklmnopqrstuvwxyz012345";
+const IV: &str = "0123456789abcdef";
+const HISTORY: &str = "/uapi/domestic-stock/v1/trading/inquire-daily-ccld";
+
+async fn server() -> MockServer {
+    venue(|request| match request.path.as_str() {
+        "/oauth2/Approval" => {
+            let body: Value = serde_json::from_str(&request.body).unwrap();
+            assert_eq!(body["secretkey"], "app-secret");
+            Reply::new(200, r#"{"approval_key":"approval"}"#)
+        }
+        HISTORY => {
+            let number = request.param("ODNO").unwrap();
+            let row = json!({
+                "ord_dt": request.param("INQR_STRT_DT").unwrap(), "ord_gno_brno": "91252",
+                "odno": number, "orgn_odno": "", "sll_buy_dvsn_cd": "02", "pdno": "005930",
+                "ord_qty": "10", "ord_unpr": "70000", "ord_tmd": "100000", "tot_ccld_qty": "4",
+                "avg_prvs": "70000", "cncl_yn": "N", "ord_dvsn_cd": "00", "cncl_cfrm_qty": "0",
+                "rmn_qty": "6", "rjct_qty": "0", "excg_id_dvsn_Cd": "KRX",
+            });
+            ok(&format!(r#""output1":[{row}]"#))
+        }
+        other => panic!("unexpected request to {other}"),
+    })
+    .await
+}
+
+fn client(server: &MockServer) -> Kis {
+    let mut config = config(server, Environment::Live);
+    config.endpoints.stream = server.url().replace("http:", "ws:");
+    config.hts_id = Some("user".into());
+    config.timeout = Duration::from_secs(5);
+    Kis::new(config).unwrap()
+}
+
+fn product(code: &str) -> InstrumentId {
+    InstrumentId::new(Environment::Live.venue_id(), code)
+}
+
+/// Returns type, function and key of the next request.
+async fn request(socket: &mut MockSocket) -> (String, String, String) {
+    let text = timeout(Duration::from_secs(5), socket.receive()).await;
+    let message: Value = serde_json::from_str(&text.unwrap().unwrap()).unwrap();
+    assert_eq!(message["header"]["approval_key"], "approval");
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    let input = &message["body"]["input"];
+    (
+        text(&message["header"]["tr_type"]),
+        text(&input["tr_id"]),
+        text(&input["tr_key"]),
+    )
+}
+
+async fn respond(socket: &mut MockSocket, id: &str, key: &str, code: &str) {
+    let status = if code == "OPSP0000" { "0" } else { "1" };
+    let message = json!({
+        "header": {"tr_id": id, "tr_key": key, "encrypt": "N"},
+        "body": {"rt_cd": status, "msg_cd": code, "msg1": "message",
+            "output": {"iv": IV, "key": KEY}},
+    });
+    socket.send(message.to_string()).await;
+}
+
+/// Confirms so many subscriptions and returns their keys.
+async fn confirm(socket: &mut MockSocket, count: usize) -> Vec<String> {
+    let mut keys = Vec::new();
+    for _ in 0..count {
+        let (kind, id, key) = request(socket).await;
+        assert_eq!(kind, "1");
+        respond(socket, &id, &key, "OPSP0000").await;
+        keys.push(key);
+    }
+    keys.sort();
+    keys
+}
+
+async fn next<T>(events: &mut EventStream<T>) -> T {
+    timeout(Duration::from_secs(5), events.next())
+        .await
+        .expect("an event must arrive")
+        .expect("the stream must go on")
+        .unwrap()
+}
+
+fn trade(code: &str, price: &str) -> String {
+    let mut fields = vec!["0"; 47];
+    (fields[0], fields[1], fields[2]) = (code, "093001", price);
+    (fields[12], fields[21], fields[33]) = ("7", "1", "20261224");
+    fields.join("^")
+}
+
+fn price(event: MarketEvent) -> String {
+    match event {
+        MarketEvent::Trade(trade) => trade.price.to_string(),
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn trades(client: &Kis, codes: &[&str]) -> EventStream<MarketEvent> {
+    let ids: Vec<_> = codes.iter().map(|code| product(code)).collect();
+    let events = client.market_events(&ids, &[MarketChannel::Trades]);
+    events.await.unwrap()
+}
+
+/// Opens a stream of trades of Samsung.
+async fn opened(server: &MockServer, client: &Kis) -> (EventStream<MarketEvent>, MockSocket) {
+    let serve = async {
+        let mut socket = server.accept().await;
+        confirm(&mut socket, 1).await;
+        socket
+    };
+    tokio::join!(trades(client, &["005930"]), serve)
+}
+
+#[tokio::test]
+async fn reads_trades_in_batches() {
+    let server = server().await;
+    let client = client(&server);
+    let (mut events, mut socket) = opened(&server, &client).await;
+    let batch = format!("{}^{}", trade("005930", "70000"), trade("005930", "70100"));
+    socket.send(format!("0|H0STCNT0|002|{batch}")).await;
+    let MarketEvent::Trade(first) = next(&mut events).await else {
+        panic!("expected a trade");
+    };
+    assert_eq!(first.instrument, samsung());
+    assert_eq!(
+        (first.qty.to_string(), first.taker),
+        ("7".into(), Some(Side::Buy))
+    );
+    assert_eq!(first.time.0, 1_798_072_201_000);
+    assert_eq!(price(next(&mut events).await), "70100");
+}
+
+#[tokio::test]
+async fn reads_books() {
+    let server = server().await;
+    let client = client(&server);
+    let serve = async {
+        let mut socket = server.accept().await;
+        confirm(&mut socket, 1).await;
+        let mut fields = vec!["0".to_owned(); 63];
+        fields[0] = "005930".into();
+        fields[1] = "093001".into();
+        // The tenth level is empty.
+        for level in 0..9 {
+            fields[3 + level] = (70_100 + level * 100).to_string();
+            fields[13 + level] = (70_000 - level * 100).to_string();
+            fields[23 + level] = (level + 1).to_string();
+            fields[33 + level] = (level + 11).to_string();
+        }
+        socket
+            .send(format!("0|H0STASP0|001|{}", fields.join("^")))
+            .await;
+        socket
+    };
+    let ids = [samsung()];
+    let (events, _socket) = tokio::join!(client.market_events(&ids, &[MarketChannel::Book]), serve);
+    let MarketEvent::Book(book) = next(&mut events.unwrap()).await else {
+        panic!("expected a book");
+    };
+    assert_eq!((book.asks.len(), book.bids.len()), (9, 9));
+    let level = |level: &cex_core::Level| (level.price.to_string(), level.qty.to_string());
+    assert_eq!(level(&book.asks[0]), ("70100".into(), "1".into()));
+    assert_eq!(level(&book.bids[1]), ("69900".into(), "12".into()));
+}
+
+/// The venue allows one connection per app key.
+#[tokio::test]
+async fn shares_one_connection() {
+    let server = server().await;
+    let client = client(&server);
+    let (mut first, mut socket) = opened(&server, &client).await;
+    // Only what is new is requested.
+    let clone = client.clone();
+    let (mut second, keys) = tokio::join!(
+        trades(&clone, &["005930", "000660", "000660"]),
+        confirm(&mut socket, 1)
+    );
+    assert_eq!(keys, ["000660"]);
+    for code in ["005930", "000660"] {
+        let data = trade(code, "100");
+        socket.send(format!("0|H0STCNT0|001|{data}")).await;
+    }
+    next(&mut first).await;
+    next(&mut second).await;
+    let MarketEvent::Trade(other) = next(&mut second).await else {
+        panic!("expected a trade");
+    };
+    assert_eq!(other.instrument, product("000660"));
+    // Nobody else needs the second product.
+    drop(second);
+    let (kind, _, key) = request(&mut socket).await;
+    assert_eq!((kind.as_str(), key.as_str()), ("2", "000660"));
+    respond(&mut socket, "H0STCNT0", "000660", "OPSP0001").await;
+    // The first stream got nothing of the second product.
+    socket
+        .send(format!("0|H0STCNT0|001|{}", trade("005930", "200")))
+        .await;
+    assert_eq!(price(next(&mut first).await), "200");
+    // The last one closes the connection, and another can be opened.
+    drop(first);
+    while socket.receive().await.is_some() {}
+    let (_events, _socket) = opened(&server, &client).await;
+}
+
+#[tokio::test]
+async fn refuses_too_many_registrations() {
+    let server = server().await;
+    let client = client(&server);
+    let (_events, _socket) = opened(&server, &client).await;
+    let ids: Vec<_> = (0..41).map(|n| product(&format!("{n:06}"))).collect();
+    let error = client.market_events(&ids, &[MarketChannel::Trades]).await;
+    assert_eq!(error.err().unwrap().kind, ErrorKind::Validation);
+    let nothing = client.market_events(&[], &[MarketChannel::Trades]).await;
+    assert_eq!(nothing.err().unwrap().kind, ErrorKind::Validation);
+    let foreign = [InstrumentId::new(Environment::Paper.venue_id(), "005930")];
+    let error = client
+        .market_events(&foreign, &[MarketChannel::Trades])
+        .await;
+    assert_eq!(error.err().unwrap().kind, ErrorKind::Validation);
+}
+
+/// A refused subscription must not disturb the others.
+#[tokio::test]
+async fn reports_refused_subscriptions() {
+    let server = server().await;
+    let client = client(&server);
+    let (mut first, mut socket) = opened(&server, &client).await;
+    let serve = async {
+        let (_, id, key) = request(&mut socket).await;
+        respond(&mut socket, &id, &key, "OPSP0008").await;
+    };
+    let ids = [product("999999")];
+    let (result, ()) = tokio::join!(client.market_events(&ids, &[MarketChannel::Trades]), serve);
+    let error = result.err().unwrap();
+    assert_eq!(error.venue_code.as_deref(), Some("OPSP0008"));
+    socket
+        .send(format!("0|H0STCNT0|001|{}", trade("005930", "100")))
+        .await;
+    assert_eq!(price(next(&mut first).await), "100");
+}
+
+#[tokio::test]
+async fn subscribes_again_after_a_reconnect() {
+    let server = server().await;
+    let client = client(&server);
+    let (mut first, mut socket) = opened(&server, &client).await;
+    let (mut second, _) = tokio::join!(trades(&client, &["000660"]), confirm(&mut socket, 1));
+    drop(socket);
+    for events in [&mut first, &mut second] {
+        assert_eq!(next(events).await, gap(GapReason::Disconnected));
+    }
+    let mut socket = server.accept().await;
+    // Another session of the app key is still open.
+    let (_, id, key) = request(&mut socket).await;
+    respond(&mut socket, &id, &key, "OPSP8996").await;
+    let mut socket = server.accept().await;
+    assert_eq!(confirm(&mut socket, 2).await, ["000660", "005930"]);
+    for events in [&mut first, &mut second] {
+        assert_eq!(next(events).await, gap(GapReason::Reconnected));
+    }
+}
+
+fn gap(reason: GapReason) -> MarketEvent {
+    MarketEvent::Gap {
+        reason,
+        instrument: None,
+    }
+}
+
+#[tokio::test]
+async fn answers_pings_and_reports_garbage() {
+    let server = server().await;
+    let client = client(&server);
+    let (mut events, mut socket) = opened(&server, &client).await;
+    let ping = r#"{"header":{"tr_id":"PINGPONG","datetime":"20261224093000"}}"#;
+    socket.send(ping).await;
+    assert_eq!(socket.receive().await.unwrap(), ping);
+    let short = "0|H0STCNT0|001|005930^093001";
+    let uneven = format!("0|H0STCNT0|002|{}", trade("005930", "100"));
+    for bad in ["nonsense", short, &uneven] {
+        socket.send(bad).await;
+        assert_eq!(
+            next(&mut events).await,
+            gap(GapReason::Undecodable),
+            "{bad}"
+        );
+    }
+}
+
+/// Wrong keys end the attempt at once instead of trying forever.
+#[tokio::test]
+async fn gives_up_without_approval() {
+    let refusal = r#"{"error_code":"EGW00103","error_description":"유효하지 않은 AppKey입니다."}"#;
+    let server = venue(move |_| Reply::new(403, refusal)).await;
+    let result = client(&server)
+        .market_events(&[samsung()], &[MarketChannel::Trades])
+        .await;
+    assert_eq!(result.err().unwrap().kind, ErrorKind::Authentication);
+}
+
+fn notice(fields: &[(usize, &str)]) -> String {
+    let mut notice = vec![""; 26];
+    let defaults = [
+        (1, "1234567801"),
+        (2, "0000000005"),
+        (4, "02"),
+        (5, "0"),
+        (8, "005930"),
+        (9, "0000000004"),
+        (10, "000070000"),
+        (11, "100001"),
+        (12, "0"),
+        (13, "2"),
+        (14, "2"),
+        (15, "91252"),
+        (19, "1"),
+    ];
+    for (index, value) in defaults.iter().chain(fields) {
+        notice[*index] = value;
+    }
+    let plain = notice.join("^");
+    let cipher = cbc::Encryptor::<aes::Aes256>::new_from_slices(KEY.as_bytes(), IV.as_bytes());
+    let bytes = cipher
+        .unwrap()
+        .encrypt_padded_vec::<Pkcs7>(plain.as_bytes());
+    format!("1|H0STCNI0|001|{}", STANDARD.encode(bytes))
+}
+
+#[tokio::test]
+async fn reports_fills_and_order_states() {
+    let server = server().await;
+    let client = client(&server);
+    let serve = async {
+        let mut socket = server.accept().await;
+        assert_eq!(confirm(&mut socket, 1).await, ["user"]);
+        socket
+    };
+    let (events, mut socket) = tokio::join!(client.order_events(), serve);
+    let mut events = events.unwrap();
+    // Other accounts of the same user.
+    socket.send(notice(&[(1, "8765432101")])).await;
+    socket.send(notice(&[])).await;
+    let OrderEvent::Fill(fill) = next(&mut events).await else {
+        panic!("expected a fill");
+    };
+    assert_eq!(
+        (fill.price.to_string(), fill.qty.to_string()),
+        ("70000".into(), "4".into())
+    );
+    assert_eq!(
+        (fill.side, fill.order.order_id.as_str()),
+        (Side::Buy, "0000000005")
+    );
+    let OrderEvent::Update(order) = next(&mut events).await else {
+        panic!("expected an update");
+    };
+    assert_eq!(order.reference, fill.order);
+    assert_eq!(
+        (order.status, order.filled.to_string()),
+        (OrderStatus::PartiallyFilled, "4".into())
+    );
+    // Not a fill, although the quantity field is set: a cancellation. What
+    // matters is the state of the original order.
+    socket
+        .send(notice(&[
+            (2, "0000000006"),
+            (3, "0000000005"),
+            (5, "2"),
+            (13, "1"),
+        ]))
+        .await;
+    let OrderEvent::Update(order) = next(&mut events).await else {
+        panic!("expected an update");
+    };
+    assert_eq!(order.reference.order_id.as_str(), "0000000005");
+    // Unreadable content.
+    socket.send("1|H0STCNI0|001|AAAA").await;
+    let expected = OrderEvent::Gap(GapReason::Undecodable);
+    assert_eq!(next(&mut events).await, expected);
+}
+
+#[tokio::test]
+async fn order_events_need_the_user() {
+    let server = server().await;
+    let mut config = config(&server, Environment::Live);
+    config.hts_id = None;
+    let result = Kis::new(config).unwrap().order_events().await;
+    assert_eq!(result.err().unwrap().kind, ErrorKind::Validation);
+}

@@ -28,6 +28,8 @@ pub enum GapReason {
     Sequence,
     /// A message arrived that could not be read.
     Undecodable,
+    /// The venue announced a change whose details could not be fetched.
+    Unresolved,
 }
 
 /// Public market event.

@@ -47,12 +47,12 @@ pub(crate) fn check_change(response: &Response) -> Result<(), Failure> {
         None => false,
         // Success and an error at once.
         Some(_) if claims_success(response) => false,
-        // The venue itself asks to check whether the request went through, or
-        // lost contact with the system behind it.
-        Some(
-            "EGW00001" | "EGW00002" | "EGW00202" | "EGW00203" | "EGW00300" | "EGW00301"
-            | "EGW00302",
-        ) => false,
+        // The gateway either refused the request itself or lost contact with
+        // the system behind it. Only the former proves anything.
+        Some(code) if code.starts_with("EGW") => matches!(
+            error.kind,
+            ErrorKind::RateLimited | ErrorKind::Authentication | ErrorKind::Permission
+        ),
         // Errors between its systems, except for complaints about the input.
         Some(code) if code.starts_with("OPSQ") => {
             code.starts_with("OPSQ2") || code.starts_with("OPSQ999")
@@ -77,8 +77,10 @@ pub(crate) fn from_response(response: &Response) -> Error {
 }
 
 fn refusal(status: u16, body: Body) -> Error {
-    let code = body.msg_cd.or(body.error_code);
-    let code = code.map(|code| code.trim().to_owned());
+    let codes = [body.msg_cd, body.error_code].into_iter().flatten();
+    let mut codes = codes.map(|code| code.trim().to_owned());
+    // A blank code says as little as none.
+    let code = codes.find(|code| !code.is_empty());
     let kind = classify(status, code.as_deref());
     let message = body.msg1.or(body.error_description);
     let message = message.map(|message| message.trim().to_owned());

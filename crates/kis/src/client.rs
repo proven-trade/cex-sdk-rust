@@ -1,7 +1,7 @@
 //! Connection to the venue.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as SyncMutex};
 use std::time::Duration;
 
 use cex_core::{EquityInstrument, Error, ErrorKind, InstrumentId, Timestamp, Venue, VenueId};
@@ -17,6 +17,7 @@ use tokio::time::Instant;
 
 use crate::catalog::Listings;
 use crate::error;
+use crate::hub::Hub;
 use crate::session::Calendar;
 use crate::token::{MemoryStore, Token, TokenStore, Tokens};
 use crate::trade::KisOptions;
@@ -49,8 +50,14 @@ impl Environment {
             Self::Live => "https://openapi.koreainvestment.com:9443",
             Self::Paper => "https://openapivts.koreainvestment.com:29443",
         };
+        // The venue does not offer an encrypted connection.
+        let stream = match self {
+            Self::Live => "ws://ops.koreainvestment.com:21000",
+            Self::Paper => "ws://ops.koreainvestment.com:31000",
+        };
         Endpoints {
             rest: rest.into(),
+            stream: stream.into(),
             master: "https://new.real.download.dws.co.kr/common/master".into(),
         }
     }
@@ -61,6 +68,8 @@ impl Environment {
 pub struct Endpoints {
     /// REST API.
     pub rest: String,
+    /// Real-time data.
+    pub stream: String,
     /// Product lists, which are the same for all environments.
     pub master: String,
 }
@@ -138,6 +147,8 @@ pub struct Config {
     pub credentials: Credentials,
     /// Account for orders and balances. Market data works without one.
     pub account: Option<Account>,
+    /// User name of the trading program (HTS ID), needed only for order events.
+    pub hts_id: Option<String>,
     /// Where access tokens are kept. The default forgets them when the client
     /// is dropped. Use one store for all clients of an app key, because the
     /// venue limits how often tokens are issued.
@@ -158,6 +169,7 @@ impl Config {
             endpoints: environment.endpoints(),
             credentials,
             account: None,
+            hts_id: None,
             tokens: Arc::new(MemoryStore::default()),
             requests_per_second: match environment {
                 Environment::Live => 18,
@@ -204,6 +216,10 @@ pub(crate) struct Inner {
     pub(crate) tokens: Tokens,
     pub(crate) listings: Mutex<Option<Arc<Listings>>>,
     pub(crate) calendar: Mutex<Option<Calendar>>,
+    /// The real-time session, if there is one.
+    pub(crate) hub: SyncMutex<Option<Hub>>,
+    /// Rate limit of keys for real-time sessions.
+    pub(crate) approvals: Arc<str>,
     clock: Clock,
     /// Rate limit of the app key.
     requests: Arc<str>,
@@ -256,6 +272,8 @@ impl Kis {
             per_second(limit, limit.div_ceil(5).min(limit / 2)),
         );
         limiter.set_rule(issues.clone(), per_second(1, 0));
+        let approvals: Arc<str> = format!("{name}:approvals").into();
+        limiter.set_rule(approvals.clone(), per_second(1, 0));
         let executor = Executor::new(Http::new(config.http.clone())?, limiter);
         Ok(Self {
             inner: Arc::new(Inner {
@@ -263,6 +281,8 @@ impl Kis {
                 venue,
                 listings: Mutex::default(),
                 calendar: Mutex::default(),
+                hub: SyncMutex::default(),
+                approvals,
                 config,
                 executor,
                 clock: Clock::new(),

@@ -10,7 +10,10 @@ license = "Apache-2.0"
 repository = "https://github.com/proven-trade/cex-sdk-rust"
 
 [workspace.dependencies]
+aes = "0.9"
+base64 = "0.23"
 bytes = "1"
+cbc = { version = "0.2", features = ["alloc"] }
 cex-book = { path = "crates/book" }
 cex-core = { path = "crates/core" }
 cex-runtime = { path = "crates/runtime" }

@@ -239,7 +239,9 @@ impl Rows {
                 && !other.cancels
                 && !other.is_rejected()
         });
-        candidates.last().filter(|_| row.may_be_replaced())
+        candidates
+            .max_by_key(|row| &row.number)
+            .filter(|_| row.may_be_replaced())
     }
 
     /// Follows amendments to the order that is alive now.

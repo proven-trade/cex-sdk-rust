@@ -5,6 +5,7 @@
 
 mod clock;
 mod exec;
+pub mod feed;
 mod http;
 mod limit;
 mod outcome;
