@@ -45,11 +45,15 @@ async fn server() -> MockServer {
 }
 
 fn client(server: &MockServer) -> Kis {
+    Kis::new(stream_config(server)).unwrap()
+}
+
+fn stream_config(server: &MockServer) -> cex_kis::Config {
     let mut config = config(server, Environment::Live);
     config.endpoints.stream = server.url().replace("http:", "ws:");
     config.hts_id = Some("user".into());
     config.timeout = Duration::from_secs(5);
-    Kis::new(config).unwrap()
+    config
 }
 
 fn product(code: &str) -> InstrumentId {
@@ -294,7 +298,9 @@ async fn answers_pings_and_reports_garbage() {
     let (mut events, mut socket) = opened(&server, &client).await;
     let ping = r#"{"header":{"tr_id":"PINGPONG","datetime":"20261224093000"}}"#;
     socket.send(ping).await;
-    assert_eq!(socket.receive().await.unwrap(), ping);
+    // The official samples answer with a pong frame.
+    let pong = timeout(Duration::from_secs(5), socket.receive_pong()).await;
+    assert_eq!(pong.unwrap().unwrap(), ping);
     let short = "0|H0STCNT0|001|005930^093001";
     let uneven = format!("0|H0STCNT0|002|{}", trade("005930", "100"));
     for bad in ["nonsense", short, &uneven] {
@@ -391,6 +397,8 @@ async fn reports_fills_and_order_states() {
             (3, "0000000005"),
             (5, "2"),
             (13, "1"),
+            // Received, but not confirmed yet.
+            (14, "1"),
         ]))
         .await;
     let OrderEvent::Update(order) = next(&mut events).await else {
@@ -413,4 +421,141 @@ async fn order_events_need_the_user() {
     config.hts_id = None;
     let result = Kis::new(config).unwrap().order_events().await;
     assert_eq!(result.err().unwrap().kind, ErrorKind::Validation);
+}
+
+/// The venue confirms the topics of one stream before those of another.
+#[tokio::test]
+async fn early_streams_hear_of_interruptions() {
+    let server = server().await;
+    let client = client(&server);
+    let first = async {
+        let events = trades(&client, &["005930"]).await;
+        (events, tokio::time::Instant::now())
+    };
+    let second = trades(&client, &["000660"]);
+    let serve = async {
+        let mut socket = server.accept().await;
+        for _ in 0..2 {
+            let (_, id, key) = request(&mut socket).await;
+            if key == "005930" {
+                respond(&mut socket, &id, &key, "OPSP0000").await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(socket);
+        let mut socket = server.accept().await;
+        confirm(&mut socket, 2).await;
+        socket
+    };
+    let ((mut first, _), _second, _socket) = tokio::join!(first, second, serve);
+    assert_eq!(next(&mut first).await, gap(GapReason::Disconnected));
+    assert_eq!(next(&mut first).await, gap(GapReason::Reconnected));
+}
+
+/// After a reconnect the venue answers for one stream but not for the other.
+#[tokio::test]
+async fn missing_confirmations_cause_a_reconnect() {
+    let server = server().await;
+    let mut config = stream_config(&server);
+    config.timeout = Duration::from_secs(1);
+    let client = Kis::new(config).unwrap();
+    let (mut first, mut socket) = opened(&server, &client).await;
+    let (mut second, _) = tokio::join!(trades(&client, &["000660"]), confirm(&mut socket, 1));
+    drop(socket);
+    let mut socket = server.accept().await;
+    for _ in 0..2 {
+        let (_, id, key) = request(&mut socket).await;
+        if key == "005930" {
+            respond(&mut socket, &id, &key, "OPSP0000").await;
+        }
+    }
+    // One stream does not wait for the other.
+    assert_eq!(next(&mut first).await, gap(GapReason::Disconnected));
+    assert_eq!(next(&mut first).await, gap(GapReason::Reconnected));
+    let mut socket = server.accept().await;
+    confirm(&mut socket, 2).await;
+    assert_eq!(next(&mut second).await, gap(GapReason::Disconnected));
+    assert_eq!(next(&mut second).await, gap(GapReason::Reconnected));
+}
+
+/// Serves the order history from these filled and remaining quantities, and
+/// repeats the last one.
+async fn lagging(states: &'static [(&'static str, &'static str)]) -> MockServer {
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    venue(move |request| {
+        if request.path == "/oauth2/Approval" {
+            return Reply::new(200, r#"{"approval_key":"approval"}"#);
+        }
+        let index = asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (filled, rest) = states[index.min(states.len() - 1)];
+        let row = json!({
+            "ord_dt": request.param("INQR_STRT_DT").unwrap(), "ord_gno_brno": "91252",
+            "odno": "0000000005", "orgn_odno": "", "sll_buy_dvsn_cd": "02", "pdno": "005930",
+            "ord_qty": "4", "ord_unpr": "70000", "ord_tmd": "100000", "tot_ccld_qty": filled,
+            "avg_prvs": "70000", "cncl_yn": "N", "ord_dvsn_cd": "00", "cncl_cfrm_qty": "0",
+            "rmn_qty": rest, "rjct_qty": "0", "excg_id_dvsn_Cd": "KRX",
+        });
+        ok(&format!(r#""output1":[{row}]"#))
+    })
+    .await
+}
+
+/// Sends one notice and returns the event about the state of the order.
+async fn state_after(server: &MockServer, notice: String) -> OrderEvent {
+    let client = client(server);
+    let serve = async {
+        let mut socket = server.accept().await;
+        confirm(&mut socket, 1).await;
+        socket.send(notice).await;
+        socket
+    };
+    let (events, _socket) = tokio::join!(client.order_events(), serve);
+    let mut events = events.unwrap();
+    loop {
+        match next(&mut events).await {
+            OrderEvent::Fill(_) => {}
+            other => return other,
+        }
+    }
+}
+
+/// A state from before the notice must not pass for the current one.
+#[tokio::test]
+async fn waits_until_the_history_has_caught_up() {
+    let filled = lagging(&[("0", "4"), ("4", "0")]).await;
+    let OrderEvent::Update(order) = state_after(&filled, notice(&[])).await else {
+        panic!("expected an update");
+    };
+    assert_eq!(order.status, OrderStatus::Filled);
+    let cancel = notice(&[(2, "0000000006"), (3, "0000000005"), (5, "2"), (13, "1")]);
+    let canceled = lagging(&[("0", "4"), ("0", "0")]).await;
+    let OrderEvent::Update(order) = state_after(&canceled, cancel).await else {
+        panic!("expected an update");
+    };
+    assert_ne!(order.status, OrderStatus::Accepted);
+    let stuck = lagging(&[("0", "4")]).await;
+    let event = state_after(&stuck, notice(&[])).await;
+    assert_eq!(event, OrderEvent::Gap(GapReason::Unresolved));
+}
+
+/// The answer to an old request must not end a stream that asked again.
+#[tokio::test]
+async fn ignores_failed_unsubscribing() {
+    let server = server().await;
+    let client = client(&server);
+    let (mut first, mut socket) = opened(&server, &client).await;
+    let serve = async {
+        let (_, id, key) = request(&mut socket).await;
+        respond(&mut socket, &id, &key, "OPSP0003").await;
+        respond(&mut socket, &id, &key, "OPSP0000").await;
+        socket
+    };
+    let (mut second, mut socket) = tokio::join!(trades(&client, &["000660"]), serve);
+    for code in ["005930", "000660"] {
+        socket
+            .send(format!("0|H0STCNT0|001|{}", trade(code, "100")))
+            .await;
+    }
+    assert_eq!(price(next(&mut first).await), "100");
+    assert_eq!(price(next(&mut second).await), "100");
 }

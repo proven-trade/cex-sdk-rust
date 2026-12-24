@@ -340,3 +340,42 @@ fn stores_tokens_in_private_files() {
     assert_eq!(store.load("a").unwrap_err().kind, ErrorKind::Decode);
     std::fs::remove_dir_all(&directory).unwrap();
 }
+
+/// The first caller gives up while the venue is issuing. Another token would
+/// be refused for a minute.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_abandoned_caller_does_not_lose_the_token() {
+    let issues = Arc::new(AtomicUsize::new(0));
+    let counter = issues.clone();
+    let server = MockServer::start(move |request| {
+        if request.path == "/oauth2/tokenP" {
+            counter.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(400));
+            return issued("one");
+        }
+        Reply::new(200, r#"{"rt_cd":"0","msg_cd":"OK","msg1":""}"#)
+    })
+    .await;
+    let client = client(&server, Arc::new(MemoryStore::default()));
+    let first = tokio::time::timeout(Duration::from_millis(200), ask(&client)).await;
+    assert!(first.is_err());
+    assert!(ask(&client).await.is_ok());
+    assert_eq!(issues.load(Ordering::SeqCst), 1);
+}
+
+/// Order lookups compare times, so a wrong local clock must not matter.
+#[tokio::test]
+async fn follows_the_clock_of_the_venue() {
+    let server = MockServer::start(move |request| {
+        let reply = match request.path.as_str() {
+            "/oauth2/tokenP" => issued("one"),
+            _ => Reply::new(200, r#"{"rt_cd":"0","msg_cd":"OK","msg1":""}"#),
+        };
+        reply.header("date", "Wed, 01 Jan 2098 00:00:00 GMT")
+    })
+    .await;
+    let client = client(&server, Arc::new(MemoryStore::default()));
+    ask(&client).await.unwrap();
+    let ahead = client.now().0 - 4_039_372_800_000;
+    assert!((0..60_000).contains(&ahead), "{ahead}");
+}

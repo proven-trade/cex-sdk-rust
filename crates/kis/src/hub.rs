@@ -15,11 +15,11 @@ use secrecy::ExposeSecret;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{Notify, oneshot};
-use tokio::time::{sleep, timeout_at};
+use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::client::{Kis, remaining};
 use crate::error::{decode, from_response};
-use crate::notice::{Cipher, NOTICES, NOTICES_PAPER, Notice};
+use crate::notice::{Cipher, Known, Least, NOTICES, NOTICES_PAPER, Notice};
 use crate::stream::{BOOK, TRADES, read_book, read_trade};
 
 /// Most registrations of one connection.
@@ -29,12 +29,15 @@ const BUFFER: usize = 1024;
 /// The venue blocks app keys that connect too often.
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
-/// How often to look for an order that the history does not list yet.
+/// Longest wait for the confirmation of a topic after a reconnect.
+const MAX_CONFIRMATION: Duration = Duration::from_secs(10);
+/// How often to look for an order until the history has caught up with a
+/// notice. The pause doubles.
 const LOOKUPS: u32 = 4;
 const LOOKUP_PAUSE: Duration = Duration::from_millis(500);
 
 /// One registration at the venue.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Topic {
     /// Function, such as trades.
     pub(crate) id: &'static str,
@@ -160,11 +163,13 @@ impl Hub {
     fn start(client: &Kis) -> Self {
         let shared = Arc::new(Shared::default());
         let http = &client.inner.config.http;
+        let patience = client.inner.config.timeout.min(MAX_CONFIRMATION);
         let config = WsConfig {
             local_ip: http.local_ip,
             connect_timeout: http.connect_timeout,
             min_backoff: MIN_BACKOFF,
             max_backoff: MAX_BACKOFF,
+            tick_interval: Some((patience / 2).max(Duration::from_millis(100))),
             ..WsConfig::default()
         };
         let session = Session {
@@ -174,9 +179,12 @@ impl Hub {
             sent: HashMap::new(),
             cipher: None,
             lookups: HashMap::new(),
+            known: Known::default(),
+            patience,
         };
         let (handle, events) = ws::spawn(session, config);
-        tokio::spawn(supervise(events, shared.clone()));
+        let end = End(shared.clone());
+        tokio::spawn(supervise(events, end));
         Self { shared, handle }
     }
 
@@ -213,16 +221,26 @@ enum Refusal {
     Full,
 }
 
+/// Closes the registry even if the Tokio runtime is shut down.
+struct End(Arc<Shared>);
+
+impl Drop for End {
+    fn drop(&mut self) {
+        let message = "the real-time session has ended";
+        self.0.finish(&Error::new(ErrorKind::Unavailable, message));
+    }
+}
+
 /// Ends the session when it fails or nobody needs it anymore.
-async fn supervise(mut events: EventStream<Infallible>, shared: Arc<Shared>) {
+async fn supervise(mut events: EventStream<Infallible>, end: End) {
+    let shared = &end.0;
     loop {
         tokio::select! {
             event = events.next() => {
-                let error = match event {
-                    Some(Err(error)) => error,
-                    _ => Error::new(ErrorKind::Unavailable, "the session has ended"),
-                };
-                return shared.finish(&error);
+                if let Some(Err(error)) = event {
+                    shared.finish(&error);
+                }
+                return;
             }
             () = shared.idle.notified() => {
                 if shared.close_if_idle() {
@@ -389,16 +407,24 @@ struct ControlBody {
     output: Option<Cipher>,
 }
 
+/// A topic that was requested on the current connection.
+struct Requested {
+    at: Instant,
+    confirmed: bool,
+}
+
 struct Session {
     client: Kis,
     shared: Arc<Shared>,
     approval: String,
-    /// Requested topics, and whether the venue has confirmed them.
-    sent: HashMap<Topic, bool>,
+    sent: HashMap<Topic, Requested>,
     /// Key of the order notices.
     cipher: Option<Cipher>,
     /// Orders being looked up, and whether that has to happen once more.
     lookups: HashMap<String, bool>,
+    known: Known,
+    /// Longest wait for a confirmation.
+    patience: Duration,
 }
 
 type Out = Outbox<Infallible, Command>;
@@ -430,7 +456,11 @@ impl Session {
         for topic in wanted {
             if !self.sent.contains_key(&topic) {
                 out.send_text(self.request("1", &topic));
-                self.sent.insert(topic, false);
+                let requested = Requested {
+                    at: Instant::now(),
+                    confirmed: false,
+                };
+                self.sent.insert(topic, requested);
             }
         }
         self.settle(out);
@@ -440,15 +470,18 @@ impl Session {
     fn settle(&self, out: &mut Out) {
         let mut registry = self.shared.registry();
         for subscriber in &mut registry.subscribers {
-            let active = |topic| self.sent.get(topic) == Some(&true);
-            if subscriber.topics.iter().all(active)
-                && let Some(ready) = subscriber.ready.take()
-            {
+            let active = |topic| self.sent.get(topic).is_some_and(|sent| sent.confirmed);
+            if !subscriber.topics.iter().all(active) {
+                continue;
+            }
+            match subscriber.ready.take() {
                 // An error means that the caller has given up.
-                let _ = ready.send(Ok(()));
+                Some(ready) => drop(ready.send(Ok(()))),
+                // Ignored unless the stream was interrupted.
+                None => subscriber.sink.gap(GapReason::Reconnected),
             }
         }
-        if self.sent.values().all(|confirmed| *confirmed) {
+        if self.sent.values().all(|sent| sent.confirmed) {
             registry.trouble = None;
             out.subscribed();
         }
@@ -460,7 +493,8 @@ impl Session {
             return Ok(());
         };
         if control.header.tr_id == "PINGPONG" {
-            out.send_text(text);
+            // The official samples answer with a pong frame.
+            out.send_pong(text);
             return Ok(());
         }
         let Some(body) = control.body else {
@@ -469,8 +503,8 @@ impl Session {
         let id = control.header.tr_id.as_str();
         let key = control.header.tr_key.as_deref().unwrap_or_default();
         match body.msg_cd.as_str() {
-            // An earlier request to end a registration.
-            "OPSP0001" => return Ok(()),
+            // An earlier request to end a registration, successful or not.
+            "OPSP0001" | "OPSP0003" => return Ok(()),
             // The approval is invalid, or another session of the app key is
             // still open. A new connection can solve both.
             code @ ("OPSP0011" | "OPSP8996") => {
@@ -482,8 +516,8 @@ impl Session {
                 if [NOTICES, NOTICES_PAPER].contains(&id) && body.output.is_some() {
                     self.cipher = body.output;
                 }
-                for (topic, confirmed) in &mut self.sent {
-                    *confirmed |= topic.id == id && topic.key == key;
+                for (topic, sent) in &mut self.sent {
+                    sent.confirmed |= topic.id == id && topic.key == key;
                 }
             }
             code => {
@@ -499,9 +533,9 @@ impl Session {
     /// Ends the streams that need a refused topic.
     fn refuse(&mut self, id: &str, key: &str, error: &Error) {
         tracing::warn!(%error, id, "the venue refused a real-time request");
-        let open = self.sent.iter().filter(|(topic, confirmed)| {
+        let open = self.sent.iter().filter(|(topic, sent)| {
             // Some errors do not say which key they are about.
-            !**confirmed && topic.id == id && (key.is_empty() || topic.key == key)
+            !sent.confirmed && topic.id == id && (key.is_empty() || topic.key == key)
         });
         let refused: Vec<_> = open.map(|(topic, _)| topic.clone()).collect();
         for topic in refused {
@@ -613,6 +647,7 @@ impl Session {
         if let Some(fill) = notice.fill(&self.client) {
             self.emit(&OrderEvent::Fill(fill));
         }
+        notice.note(&mut self.known);
         for number in notice.affected() {
             match self.lookups.get_mut(&number) {
                 Some(again) => *again = true,
@@ -627,27 +662,37 @@ impl Session {
 
     fn look_up(&self, notice: Notice, number: String, out: &mut Out) {
         let client = self.client.clone();
+        let least = self.known.about(&number);
         out.run(async move {
-            let result = find(&client, &notice, &number).await;
+            let result = find(&client, &notice, &number, least).await;
             Command::Looked(Box::new(notice), number, Box::new(result))
         });
     }
 }
 
-/// Fetches an order. A notice can be faster than the history.
-async fn find(client: &Kis, notice: &Notice, number: &str) -> Result<Order, Error> {
+/// Fetches an order. A notice can be faster than the history, and a state from
+/// before it must not pass for the current one.
+async fn find(client: &Kis, notice: &Notice, number: &str, least: Least) -> Result<Order, Error> {
     use cex_core::OrderQuery;
     let reference = notice.reference(client, number);
-    let mut attempt = 1;
-    loop {
-        match client.order(&reference).await {
-            Err(error) if error.kind == ErrorKind::NotFound && attempt < LOOKUPS => {
-                attempt += 1;
-                sleep(LOOKUP_PAUSE).await;
+    let mut pause = LOOKUP_PAUSE;
+    for attempt in 1.. {
+        let error = match client.order(&reference).await {
+            Ok(order) if least.is_met_by(&order) => return Ok(order),
+            Ok(_) => {
+                let message = "the history has not caught up with a notice";
+                Error::new(ErrorKind::Unavailable, message)
             }
-            result => return result,
+            Err(error) if error.kind == ErrorKind::NotFound => error,
+            Err(error) => return Err(error),
+        };
+        if attempt == LOOKUPS {
+            return Err(error);
         }
+        sleep(pause).await;
+        pause *= 2;
     }
+    unreachable!("the last attempt returns")
 }
 
 impl WsHandler for Session {
@@ -687,25 +732,53 @@ impl WsHandler for Session {
         match command {
             Command::Sync => self.sync(out),
             Command::Looked(notice, number, result) => {
+                let again = self.lookups.remove(&number) == Some(true);
                 match *result {
                     Ok(order) => self.emit(&OrderEvent::Update(order)),
+                    // The next lookup covers this one.
+                    Err(_) if again => {}
                     Err(error) => {
                         tracing::warn!(%error, "could not fetch an order after a notice");
                         self.emit(&OrderEvent::Gap(GapReason::Unresolved));
                     }
                 }
-                if self.lookups.insert(number.clone(), false) == Some(true) {
+                if again {
+                    self.lookups.insert(number.clone(), false);
                     self.look_up(*notice, number, out);
-                } else {
-                    self.lookups.remove(&number);
                 }
             }
         }
     }
 
-    fn on_gap(&mut self, reason: GapReason, _: &mut Out) {
+    /// A stream is active as soon as its own topics are, so interruptions are
+    /// reported here and in `settle` instead.
+    fn on_gap(&mut self, _: GapReason, _: &mut Out) {}
+
+    fn on_close(&mut self) {
         for sink in self.shared.registry().active() {
-            sink.gap(reason);
+            sink.gap(GapReason::Disconnected);
         }
+    }
+
+    /// Reconnects when a stream waits too long for the confirmation of a
+    /// topic. New streams have a time limit of their own.
+    fn on_tick(&mut self) -> ws::BoxFuture<Result<(), Error>> {
+        let registry = self.shared.registry();
+        let active = registry
+            .subscribers
+            .iter()
+            .filter(|one| one.ready.is_none());
+        let late = active.flat_map(|one| &one.topics).any(|topic| {
+            let sent = self.sent.get(topic);
+            sent.is_some_and(|sent| !sent.confirmed && sent.at.elapsed() >= self.patience)
+        });
+        let result = match late {
+            true => {
+                let message = "the venue did not confirm a registration";
+                Err(Error::new(ErrorKind::Unavailable, message))
+            }
+            false => Ok(()),
+        };
+        Box::pin(async { result })
     }
 }

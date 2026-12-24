@@ -223,6 +223,7 @@ async fn unclear_responses_are_unknown_and_recoverable() {
         Fault::RespondAfter(200, r#"{"rt_cd":"0","msg_cd":"OK","output":{}}"#),
         Fault::RespondAfter(500, r#"{"rt_cd":"1","msg1":"?"}"#),
         Fault::RespondAfter(502, "bad gateway"),
+        Fault::RespondAfter(500, r#"{"rt_cd":"1","msg_cd":"OPSQ2003","msg1":"?"}"#),
         // A blank code says nothing, and an undocumented one of the gateway
         // does not prove that the order went nowhere.
         Fault::RespondAfter(500, r#"{"rt_cd":"1","msg_cd":" ","msg1":"?"}"#),
@@ -455,6 +456,7 @@ async fn ignores_refused_changes() {
         time,
         original: Some(1),
         name: "매수정정",
+        exchange: "KRX",
         side: "02".into(),
         division: "00".into(),
         price: "70100".into(),
@@ -475,4 +477,54 @@ async fn ignores_refused_changes() {
         let (order, _) = found(client.lookup(&ticket).await.unwrap());
         assert_eq!((order.reference, order.status), (ack.order.clone(), status));
     }
+}
+
+/// The documentation shows English names and a blank `cncl_yn`.
+#[tokio::test]
+async fn recognizes_changes_without_korean_names() {
+    let (broker, client) = broker().await;
+    let ack = placed(&client).await;
+    accepted(client.cancel(&ack.order).await);
+    for name in ["BUY CANCEL", "", "BUY"] {
+        broker.edit(2, |row| row.name = name);
+        let order = client.order(&ack.order).await.unwrap();
+        assert_eq!(
+            (order.status, order.replaced_by),
+            (OrderStatus::Canceled, None)
+        );
+        let ticket = OrderTicket::cancel(&ack.order, now());
+        let (order, _) = found(client.lookup(&ticket).await.unwrap());
+        assert_eq!(order.reference, ack.order, "{name}");
+    }
+    // Only an amendment can rest on the book or be changed itself.
+    let ack = placed(&client).await;
+    let order = client.order(&ack.order).await.unwrap();
+    let second = accepted(client.amend(&instrument(), &order, to_price("70100")).await);
+    broker.edit(4, |row| row.name = "");
+    let order = client.order(&ack.order).await.unwrap();
+    assert_eq!(order.replaced_by, Some(second.order.clone()));
+    let order = client.order(&second.order).await.unwrap();
+    let third = accepted(client.amend(&instrument(), &order, to_price("70200")).await);
+    broker.edit(5, |row| row.name = "");
+    let ticket = OrderTicket::cancel(&ack.order, now());
+    let (order, _) = found(client.lookup(&ticket).await.unwrap());
+    assert_eq!(order.reference, third.order);
+}
+
+/// Changing an order at the wrong exchange would look like it was gone.
+#[tokio::test]
+async fn does_not_guess_the_exchange() {
+    let (broker, client) = broker().await;
+    placed(&client).await;
+    broker.edit(1, |row| row.exchange = "");
+    let open = client.open_orders(None).await.unwrap();
+    assert_eq!(
+        refused(client.cancel(&open[0].reference).await),
+        ErrorKind::Validation
+    );
+    broker.edit(1, |row| row.exchange = "NXT");
+    let open = client.open_orders(None).await.unwrap();
+    accepted(client.cancel(&open[0].reference).await);
+    let sent = broker.server.requests_to("POST", CHANGE).pop().unwrap();
+    assert!(sent.body.contains("NXT"));
 }

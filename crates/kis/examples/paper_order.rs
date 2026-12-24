@@ -54,8 +54,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         SubmitOutcome::Accepted(ack) => println!("accepted: {ack:?}"),
         other => println!("not confirmed: {other:?}"),
     }
-    let Lookup::Found { order, .. } = client.lookup(&ticket).await? else {
-        return Err("the order was not found or is ambiguous".into());
+    let order = match client.lookup(&ticket).await? {
+        Lookup::Found { order, .. } => order,
+        other => {
+            println!("check your open orders by hand: {other:?}");
+            return Err("the order was not found or is ambiguous".into());
+        }
     };
     println!("found: {order:?}");
     let price = lowest.price;

@@ -83,6 +83,35 @@ struct Wire {
     exchange: String,
 }
 
+/// How a row relates to its original order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    None,
+    Amends,
+    Cancels,
+    /// The venue does not document how it marks changes, and this row shows no
+    /// sign that is known.
+    Unclear,
+}
+
+impl Change {
+    fn of(wire: &Wire, active: bool) -> Self {
+        let name = wire.sll_buy_dvsn_cd_name.to_uppercase();
+        if order_number(&wire.orgn_odno).is_none() {
+            Self::None
+        } else if name.contains("취소") || name.contains("CANCEL") {
+            Self::Cancels
+        } else if name.contains("정정") || active {
+            // A cancellation can neither rest on the book nor trade.
+            Self::Amends
+        } else if wire.cncl_yn == "Y" {
+            Self::Cancels
+        } else {
+            Self::Unclear
+        }
+    }
+}
+
 /// One order, amendment or cancellation.
 pub(crate) struct Row {
     pub(crate) code: String,
@@ -90,7 +119,7 @@ pub(crate) struct Row {
     pub(crate) routing: Routing,
     /// Number of the order that this one changes.
     pub(crate) original: Option<String>,
-    cancels: bool,
+    change: Change,
     pub(crate) side: Side,
     pub(crate) division: String,
     pub(crate) price: Price,
@@ -116,28 +145,24 @@ fn unexpected(what: &str) -> Error {
     Error::new(ErrorKind::Decode, message)
 }
 
-impl TryFrom<Wire> for Row {
-    type Error = Error;
-
-    fn try_from(wire: Wire) -> Result<Self, Error> {
+impl Row {
+    fn read(wire: Wire, environment: Environment) -> Result<Self, Error> {
         let date = Date::parse(&wire.ord_dt).ok_or_else(|| unexpected("date"))?;
         let qty = |text: &str| number(text).map(Qty::new);
-        let name = &wire.sll_buy_dvsn_cd_name;
-        let cancels = match (name.contains("취소"), name.contains("정정")) {
-            (true, _) => true,
-            (_, true) => false,
-            _ => wire.cncl_yn == "Y",
-        };
-        let original = order_number(&wire.orgn_odno);
+        let (filled, rest) = (qty(&wire.tot_ccld_qty)?, qty(&wire.rmn_qty)?);
         Ok(Self {
             number: order_number(&wire.odno).ok_or_else(|| unexpected("order number"))?,
             routing: Routing {
                 date,
                 branch: wire.ord_gno_brno.trim().to_owned(),
-                exchange: Exchange::parse(&wire.exchange).unwrap_or_default(),
+                exchange: match environment {
+                    Environment::Live => Exchange::parse(wire.exchange.trim()),
+                    // It has no other.
+                    Environment::Paper => Some(Exchange::Krx),
+                },
             },
-            cancels: cancels && original.is_some(),
-            original,
+            change: Change::of(&wire, filled > Qty::ZERO || rest > Qty::ZERO),
+            original: order_number(&wire.orgn_odno),
             side: match wire.sll_buy_dvsn_cd.as_str() {
                 "01" => Side::Sell,
                 "02" => Side::Buy,
@@ -146,10 +171,10 @@ impl TryFrom<Wire> for Row {
             price: Price::new(number(&wire.ord_unpr)?),
             average: Some(Price::new(number(&wire.avg_prvs)?)).filter(|price| *price > Price::ZERO),
             qty: qty(&wire.ord_qty)?,
-            filled: qty(&wire.tot_ccld_qty)?,
+            filled,
             canceled: qty(&wire.cncl_cfrm_qty)?,
             rejected: qty(&wire.rjct_qty)?,
-            rest: qty(&wire.rmn_qty)?,
+            rest,
             time: date.time(&wire.ord_tmd),
             code: wire.pdno,
             division: wire.ord_dvsn_cd,
@@ -164,7 +189,7 @@ impl Row {
 
     /// Whether something of the order is still on the book.
     pub(crate) fn rests(&self, today: Date) -> bool {
-        self.rest > Qty::ZERO && self.routing.date == today && !self.cancels
+        self.rest > Qty::ZERO && self.routing.date == today && self.change != Change::Cancels
     }
 
     fn is_filled(&self) -> bool {
@@ -189,7 +214,7 @@ impl Row {
             && !self.is_filled()
             && !self.is_rejected()
             && !self.is_immediate()
-            && !self.cancels
+            && self.change != Change::Cancels
     }
 
     fn status(&self, replaced: bool, today: Date) -> OrderStatus {
@@ -230,13 +255,26 @@ impl Rows {
         self.iter().find(|row| Some(row.number.as_str()) == number)
     }
 
+    /// Whether a change certainly replaced its original order.
+    fn amends(&self, row: &Row) -> bool {
+        match row.change {
+            Change::Amends => true,
+            // Only an order can be changed itself, not a cancellation.
+            Change::Unclear => self.iter().any(|other| {
+                other.routing.date == row.routing.date
+                    && other.original.as_ref() == Some(&row.number)
+            }),
+            Change::None | Change::Cancels => false,
+        }
+    }
+
     /// Returns the amendment that took over from an order.
     fn successor(&self, row: &Row) -> Option<&Row> {
         let candidates = self.iter().filter(|other| {
             other.routing.date == row.routing.date
                 && other.original.as_ref() == Some(&row.number)
                 && other.number != row.number
-                && !other.cancels
+                && self.amends(other)
                 && !other.is_rejected()
         });
         candidates
@@ -264,7 +302,8 @@ impl Kis {
         filter: Filter<'_>,
         priority: Priority,
     ) -> Result<Rows, Error> {
-        let exchange = match self.inner.config.environment {
+        let environment = self.inner.config.environment;
+        let exchange = match environment {
             Environment::Live => "ALL",
             Environment::Paper => "KRX",
         };
@@ -295,7 +334,7 @@ impl Kis {
                 .await?;
             let content: HistoryPage = decode(&page.body)?;
             for wire in content.output1 {
-                let row = Row::try_from(wire)?;
+                let row = Row::read(wire, environment)?;
                 // New orders can move others to the next page.
                 if seen.insert((row.routing.date, row.number.clone())) {
                     rows.push(row);

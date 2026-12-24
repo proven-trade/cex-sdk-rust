@@ -1,10 +1,11 @@
 //! Notices about the user's orders.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use aes::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use cex_core::{Fill, OrderRef, Price, Qty, Side};
+use cex_core::{Fill, Order, OrderRef, OrderStatus, Price, Qty, Side};
 use serde::Deserialize;
 
 use crate::client::{Account, Kis};
@@ -43,6 +44,46 @@ struct Execution {
     qty: Qty,
 }
 
+/// What notices have said about the orders of a day.
+#[derive(Default)]
+pub(crate) struct Known {
+    date: Option<Date>,
+    orders: HashMap<String, Least>,
+}
+
+impl Known {
+    pub(crate) fn about(&self, number: &str) -> Least {
+        self.orders.get(number).copied().unwrap_or_default()
+    }
+}
+
+/// How far an order has come at least.
+#[derive(Clone, Copy)]
+pub(crate) struct Least {
+    filled: Qty,
+    ended: bool,
+}
+
+impl Default for Least {
+    fn default() -> Self {
+        Self {
+            filled: Qty::ZERO,
+            ended: false,
+        }
+    }
+}
+
+impl Least {
+    /// Whether the history has caught up with the notices.
+    pub(crate) fn is_met_by(self, order: &Order) -> bool {
+        let open = matches!(
+            order.status,
+            OrderStatus::Accepted | OrderStatus::PartiallyFilled
+        );
+        order.filled >= self.filled && !(self.ended && open)
+    }
+}
+
 /// One notice. Which codes mean what is documented only for fills, so
 /// everything else merely says which orders to look up.
 #[derive(Clone)]
@@ -57,6 +98,10 @@ pub(crate) struct Notice {
     time: String,
     routing: Routing,
     execution: Option<Execution>,
+    /// Total quantity of the order, if it is known.
+    order_qty: Option<Qty>,
+    /// The order that is over because of this.
+    ended: Option<String>,
 }
 
 impl Notice {
@@ -70,11 +115,23 @@ impl Notice {
         } else {
             None
         };
+        let (number, original) = (order_number(field(2)?)?, order_number(field(3)?));
+        let changes = matches!(field(5)?, "1" | "2") && field(12)? != "1";
+        let ended = match (field(13)?, field(14)?) {
+            ("2", _) => None,
+            // The rest of an IOC or FOK order.
+            (_, "3") => Some(number.clone()),
+            (_, "2") if changes => original.clone(),
+            _ => None,
+        };
+        let order_qty = field(16).and_then(|qty| qty.parse().ok()).map(Qty::new);
         Some(Self {
             date,
+            order_qty: order_qty.filter(|qty| *qty > Qty::ZERO),
+            ended,
             account: field(1)?.to_owned(),
-            number: order_number(field(2)?)?,
-            original: order_number(field(3)?),
+            number,
+            original,
             cancels: field(5)? == "2",
             side: match field(4)? {
                 "01" => Side::Sell,
@@ -87,9 +144,10 @@ impl Notice {
                 date,
                 branch: field(15)?.to_owned(),
                 exchange: match field(19)? {
-                    "2" => Exchange::Nxt,
-                    "3" | "4" => Exchange::Sor,
-                    _ => Exchange::Krx,
+                    "1" => Some(Exchange::Krx),
+                    "2" => Some(Exchange::Nxt),
+                    "3" | "4" => Some(Exchange::Sor),
+                    _ => None,
                 },
             },
             execution,
@@ -117,6 +175,26 @@ impl Notice {
             cumulative: None,
             time: self.date.time(&self.time).unwrap_or(client.now()),
         })
+    }
+
+    /// Adds what this says about the state of orders.
+    pub(crate) fn note(&self, known: &mut Known) {
+        if known.date != Some(self.date) {
+            // Order numbers start again.
+            *known = Known {
+                date: Some(self.date),
+                ..Known::default()
+            };
+        }
+        if let Some(execution) = &self.execution {
+            let least = known.orders.entry(self.number.clone()).or_default();
+            let sum = Qty::new(least.filled.get() + execution.qty.get());
+            // In case the venue repeats a notice.
+            least.filled = self.order_qty.map_or(sum, |qty| sum.min(qty));
+        }
+        if let Some(number) = &self.ended {
+            known.orders.entry(number.clone()).or_default().ended = true;
+        }
     }
 
     /// Returns the orders whose state may have changed.

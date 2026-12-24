@@ -82,6 +82,19 @@ impl fmt::Display for Date {
     }
 }
 
+/// Reads the `Date` header of a response, `Wed, 21 Oct 2026 07:28:00 GMT`.
+pub(crate) fn http_date(text: &str) -> Option<Timestamp> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut parts = text.split(' ').skip(1);
+    let (day, month, year) = (parts.next()?, parts.next()?, parts.next()?);
+    let month = MONTHS.iter().position(|name| *name == month)? + 1;
+    let date = Date::parse(&format!("{year}{month:02}{day}"))?;
+    let time = date.time(&parts.next()?.replace(':', ""))?;
+    (parts.next() == Some("GMT")).then(|| Timestamp(time.0 + OFFSET))
+}
+
 /// Returns the time of day as `HHMMSS`.
 pub(crate) fn time_of_day(time: Timestamp) -> String {
     let seconds = (time.0.saturating_add(OFFSET)).rem_euclid(DAY) / 1000;
@@ -126,6 +139,19 @@ mod tests {
         assert_eq!(time_of_day(time), "152959");
         for bad in ["", "240000", "096000", "15295", "15:295"] {
             assert_eq!(date.time(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn reads_http_dates() {
+        let time = http_date("Tue, 14 Nov 2023 22:13:20 GMT");
+        assert_eq!(time, Some(Timestamp(1_700_000_000_000)));
+        for bad in [
+            "",
+            "Tue, 14 Nov 2023 22:13:20",
+            "Tue, 14 Foo 2023 22:13:20 GMT",
+        ] {
+            assert_eq!(http_date(bad), None, "{bad}");
         }
     }
 

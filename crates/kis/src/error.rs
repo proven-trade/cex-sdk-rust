@@ -55,7 +55,8 @@ pub(crate) fn check_change(response: &Response) -> Result<(), Failure> {
         ),
         // Errors between its systems, except for complaints about the input.
         Some(code) if code.starts_with("OPSQ") => {
-            code.starts_with("OPSQ2") || code.starts_with("OPSQ999")
+            // OPSQ2003 is about passing the request on, not about its content.
+            (code.starts_with("OPSQ2") && code != "OPSQ2003") || code.starts_with("OPSQ999")
         }
         Some(_) => true,
     };

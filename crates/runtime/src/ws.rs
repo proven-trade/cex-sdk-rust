@@ -144,6 +144,12 @@ impl<E, C> Outbox<E, C> {
         self.frames.push(Message::text(text.into()));
     }
 
+    /// Sends a pong frame after the current callback, for venues that expect one
+    /// in response to a message of their own.
+    pub fn send_pong(&mut self, content: impl Into<Vec<u8>>) {
+        self.frames.push(Message::Pong(content.into().into()));
+    }
+
     /// Reports that all subscriptions are active, see [`Subscribed::Later`].
     pub fn subscribed(&mut self) {
         self.subscribed = true;
@@ -172,6 +178,11 @@ pub trait WsHandler: Send + 'static {
 
     /// Called after every successful connection, to subscribe.
     fn on_open(&mut self, out: &mut Outbox<Self::Event, Self::Command>) -> Subscribed;
+
+    /// Called when a connection attempt failed or a connection ended and
+    /// another attempt follows, even if the subscriptions were not all active.
+    /// Most handlers need only [`WsHandler::on_gap`].
+    fn on_close(&mut self) {}
 
     /// Handles one message.
     ///
@@ -337,6 +348,7 @@ impl<H: WsHandler> Session<H> {
             if is_final(error.kind) {
                 return error;
             }
+            self.handler.on_close();
             if self.link == Link::Up {
                 self.link = Link::Down;
                 self.handler.on_gap(GapReason::Disconnected, &mut self.out);

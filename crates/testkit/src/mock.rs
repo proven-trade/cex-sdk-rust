@@ -109,6 +109,17 @@ impl MockSocket {
             .expect("the client must be connected");
     }
 
+    /// Returns the content of the next pong frame, or `None` once the client
+    /// disconnects.
+    pub async fn receive_pong(&mut self) -> Option<String> {
+        while let Some(Ok(message)) = self.socket.next().await {
+            if let Message::Pong(content) = message {
+                return Some(String::from_utf8_lossy(&content).into_owned());
+            }
+        }
+        None
+    }
+
     /// Returns the next text message, or `None` once the client disconnects.
     pub async fn receive(&mut self) -> Option<String> {
         while let Some(Ok(message)) = self.socket.next().await {

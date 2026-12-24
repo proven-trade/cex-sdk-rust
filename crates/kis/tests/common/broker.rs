@@ -29,6 +29,7 @@ pub struct Row {
     pub time: String,
     pub original: Option<usize>,
     pub name: &'static str,
+    pub exchange: &'static str,
     pub side: String,
     pub division: String,
     pub price: String,
@@ -123,6 +124,7 @@ fn respond(rows: &mut Vec<Row>, request: &MockRequest, (date, time): (&str, &str
         time: time.into(),
         original: None,
         name: "현금매수",
+        exchange: "KRX",
         side: "02".into(),
         division: text("ORD_DVSN"),
         price: text("ORD_UNPR"),
@@ -189,7 +191,7 @@ fn history(rows: &[Row], request: &MockRequest) -> Reply {
                 "cncl_yn": if row.name == "매수취소" { "Y" } else { "N" },
                 "ord_dvsn_cd": row.division, "cncl_cfrm_qty": row.canceled.to_string(),
                 "rmn_qty": row.rest.to_string(), "rjct_qty": row.rejected.to_string(),
-                "infm_tmd": "", "excg_id_dvsn_Cd": "KRX",
+                "infm_tmd": "", "excg_id_dvsn_Cd": row.exchange,
             })
         })
         .collect();

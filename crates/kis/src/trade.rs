@@ -38,8 +38,8 @@ const CHANGE: Call = Call {
 /// longer finds its order. Being generous only makes a result ambiguous more
 /// often; overlooking an order would invite sending it twice.
 const CLOCK_TOLERANCE: i64 = 60_000;
-/// How long the venue keeps the order history in reach.
-const HISTORY_DAYS: i64 = 90;
+/// The history reaches back three months, which can be as short as this.
+const HISTORY_DAYS: i64 = 89;
 
 /// Where an order is executed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -83,12 +83,14 @@ pub struct KisOptions {
 pub(crate) struct Routing {
     pub(crate) date: Date,
     pub(crate) branch: String,
-    pub(crate) exchange: Exchange,
+    /// `None` if the venue did not say.
+    pub(crate) exchange: Option<Exchange>,
 }
 
 impl fmt::Display for Routing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}:{}", self.date, self.branch, self.exchange.code())
+        let exchange = self.exchange.map_or("", Exchange::code);
+        write!(f, "{}:{}:{exchange}", self.date, self.branch)
     }
 }
 
@@ -99,12 +101,22 @@ impl Routing {
             let routing = Self {
                 date: Date::parse(parts.next()?)?,
                 branch: parts.next()?.to_owned(),
-                exchange: Exchange::parse(parts.next()?)?,
+                exchange: match parts.next()? {
+                    "" => None,
+                    code => Some(Exchange::parse(code)?),
+                },
             };
             parts.next().is_none().then_some(routing)
         };
         parse().ok_or_else(|| invalid("the order reference lacks the routing value KIS needs"))
     }
+}
+
+/// Day and exchange of an order.
+#[derive(Clone, Copy)]
+struct Place {
+    date: Date,
+    exchange: Exchange,
 }
 
 /// Response to an order or change. The documentation of changes spells the
@@ -226,7 +238,7 @@ impl Kis {
         &self,
         body: &[u8],
         id: &InstrumentId,
-        (date, exchange): (Date, Exchange),
+        Place { date, exchange }: Place,
         division: &str,
     ) -> Result<OrderAck, Failure> {
         let receipt: Receipt = decode(body).map_err(Failure::Unknown)?;
@@ -237,7 +249,7 @@ impl Kis {
         let routing = Routing {
             date,
             branch: receipt.output.branch.trim().to_owned(),
-            exchange,
+            exchange: Some(exchange),
         };
         Ok(OrderAck {
             order: self.reference(&id.code, &number, &routing),
@@ -289,18 +301,28 @@ impl Kis {
             Side::Sell => SELL,
         };
         let response = self.mutate(call, Priority::Order, &body).await?;
-        let place = (self.today(), request.options.exchange);
+        let place = Place {
+            date: self.today(),
+            exchange: request.options.exchange,
+        };
         self.acknowledge(&response, id, place, division)
     }
 
     /// Returns the body of a change to everything that remains of an order.
-    fn change_body(&self, order: &OrderRef, code: &str) -> Result<(Routing, Value), Error> {
+    fn change_body(&self, order: &OrderRef, code: &str) -> Result<(Place, Value), Error> {
         self.code(&order.instrument)?;
         let routing = Routing::of(order)?;
         // The same number may belong to another order today.
         if routing.date != self.today() {
             return Err(invalid("the order is not from today, so it has expired"));
         }
+        // At the wrong exchange the order would seem to be gone.
+        let exchange = routing.exchange.ok_or_else(|| {
+            invalid(
+                "KIS did not say at which exchange this order is; use the reference from its \
+                 acknowledgement",
+            )
+        })?;
         let mut body = self.account_body()?;
         body["KRX_FWDG_ORD_ORGNO"] = routing.branch.as_str().into();
         body["ORGN_ODNO"] = order.order_id.as_str().into();
@@ -309,8 +331,14 @@ impl Kis {
         body["ORD_QTY"] = "0".into();
         body["ORD_UNPR"] = "0".into();
         body["QTY_ALL_ORD_YN"] = "Y".into();
-        body["EXCG_ID_DVSN_CD"] = routing.exchange.code().into();
-        Ok((routing, body))
+        body["EXCG_ID_DVSN_CD"] = exchange.code().into();
+        Ok((
+            Place {
+                date: routing.date,
+                exchange,
+            },
+            body,
+        ))
     }
 
     fn check_amendment(
@@ -318,7 +346,7 @@ impl Kis {
         instrument: &EquityInstrument,
         order: &Order,
         change: Amendment,
-    ) -> Result<(Routing, Value), Error> {
+    ) -> Result<(Place, Value), Error> {
         if instrument.id != order.reference.instrument {
             return Err(invalid("the order belongs to another instrument"));
         }
@@ -338,10 +366,10 @@ impl Kis {
         }
         let rest = Qty::new(order.qty.get() - order.filled.get());
         instrument.check(&OrderKind::Limit(change.price), rest, self.now())?;
-        let (routing, mut body) = self.change_body(&order.reference, "01")?;
+        let (place, mut body) = self.change_body(&order.reference, "01")?;
         body["ORD_QTY"] = plain(rest.get()).into();
         body["ORD_UNPR"] = plain(change.price.get()).into();
-        Ok((routing, body))
+        Ok((place, body))
     }
 
     async fn send_cancel(&self, order: &OrderRef) -> Result<CancelAccepted, Failure> {
@@ -353,11 +381,10 @@ impl Kis {
     async fn send_amendment(
         &self,
         id: &InstrumentId,
-        routing: &Routing,
+        place: Place,
         body: &Value,
     ) -> Result<OrderAck, Failure> {
         let response = self.mutate(CHANGE, Priority::Order, body).await?;
-        let place = (routing.date, routing.exchange);
         self.acknowledge(&response, id, place, "00")
     }
 
@@ -461,12 +488,12 @@ impl OrderAmend for Kis {
         order: &Order,
         change: Amendment,
     ) -> SubmitOutcome<OrderAck> {
-        let (routing, body) = match self.check_amendment(instrument, order, change) {
+        let (place, body) = match self.check_amendment(instrument, order, change) {
             Ok(checked) => checked,
             Err(error) => return SubmitOutcome::NotSent(error),
         };
         let ticket = OrderTicket::amend(&order.reference, change, self.now());
-        let result = self.send_amendment(&instrument.id, &routing, &body).await;
+        let result = self.send_amendment(&instrument.id, place, &body).await;
         outcome(result, ticket)
     }
 }
@@ -511,11 +538,11 @@ impl OrderQuery for Kis {
     /// because KIS does not list single executions. Orders placed earlier on
     /// the first day are included, since it is unknown when they were filled.
     /// Single executions come from [`cex_core::OrderEvents`]. The history
-    /// reaches back 90 days.
+    /// reaches back 89 days.
     async fn fills(&self, id: &InstrumentId, since: Timestamp) -> Result<Vec<Fill>, Error> {
         let (first, today) = (Date::of(since), self.today());
         if first < today.plus(-HISTORY_DAYS) {
-            return Err(Error::unsupported("the history reaches back 90 days"));
+            return Err(Error::unsupported("the history reaches back 89 days"));
         }
         let filter = Filter {
             filled: "01",

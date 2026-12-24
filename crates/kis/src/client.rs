@@ -7,7 +7,7 @@ use std::time::Duration;
 use cex_core::{EquityInstrument, Error, ErrorKind, InstrumentId, Timestamp, Venue, VenueId};
 use cex_runtime::{
     Bytes, Charge, Clock, Executor, Failure, Http, HttpConfig, Limiter, Priority, Query, Request,
-    Rule,
+    Response, Rule,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
@@ -19,9 +19,13 @@ use crate::catalog::Listings;
 use crate::error;
 use crate::hub::Hub;
 use crate::session::Calendar;
+use crate::time::http_date;
 use crate::token::{MemoryStore, Token, TokenStore, Tokens};
 use crate::trade::KisOptions;
 
+/// Difference to the clock of the venue that is worth correcting. Its responses
+/// show whole seconds and take a moment to arrive.
+const CLOCK_ERROR: i64 = 2_000;
 /// Longest accepted time limit.
 const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -296,6 +300,16 @@ impl Kis {
         self.inner.clock.now()
     }
 
+    /// Corrects the clock when it differs from the venue's. Finding an order
+    /// again depends on its time.
+    pub(crate) fn observe_time(&self, response: &Response) {
+        let time = response.header("date").and_then(http_date);
+        if let Some(time) = time.filter(|time| (time.0 - self.now().0).abs() > CLOCK_ERROR) {
+            tracing::warn!("the local clock differs from the venue's, following the latter");
+            self.inner.clock.sync(time, Instant::now());
+        }
+    }
+
     pub(crate) fn deadline(&self) -> Instant {
         Instant::now() + self.inner.config.timeout.min(MAX_TIMEOUT)
     }
@@ -339,6 +353,7 @@ impl Kis {
             let response = executor
                 .query(&charges, priority, remaining(deadline), build)
                 .await?;
+            self.observe_time(&response);
             match error::check(&response) {
                 Ok(()) => {
                     let more = matches!(response.header("tr_cont"), Some("F" | "M"));
@@ -377,6 +392,7 @@ impl Kis {
         let response = executor
             .mutate(&charges, priority, remaining(deadline), build)
             .await?;
+        self.observe_time(&response);
         match error::check_change(&response) {
             Ok(()) => Ok(response.body),
             Err(failure) => {

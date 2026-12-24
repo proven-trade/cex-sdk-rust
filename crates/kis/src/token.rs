@@ -230,7 +230,7 @@ impl Kis {
             state.attempts
         };
         let attempt = async {
-            let _replacing = self.inner.tokens.replacing.lock().await;
+            let replacing = self.inner.tokens.replacing.clone().lock_owned().await;
             {
                 let state = self.inner.tokens.state();
                 if let Some(token) = self.usable(&state, 0) {
@@ -241,7 +241,18 @@ impl Kis {
                     return Err(error.clone());
                 }
             }
-            self.replace_token(0, remaining(deadline)).await
+            // Continues when this caller gives up. The venue would refuse
+            // another token for a minute if this one were lost.
+            let client = self.clone();
+            let issuing = tokio::spawn(async move {
+                let _replacing = replacing;
+                let limit = client.inner.config.timeout;
+                client.replace_token(0, limit).await
+            });
+            issuing.await.unwrap_or_else(|_| {
+                let message = "the request for an access token was aborted";
+                Err(Error::new(ErrorKind::Unavailable, message))
+            })
         };
         timeout(remaining(deadline), attempt)
             .await
@@ -354,6 +365,7 @@ impl Kis {
             .executor
             .query(&charges, Priority::Cancel, limit, build)
             .await?;
+        self.observe_time(&response);
         if !(200..300).contains(&response.status) {
             let error = error::from_response(&response);
             if error.kind == ErrorKind::RateLimited {
