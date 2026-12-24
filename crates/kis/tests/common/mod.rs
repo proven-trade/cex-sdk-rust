@@ -1,6 +1,8 @@
 //! Client setup shared by the tests.
 #![allow(dead_code, reason = "not every test file uses everything")]
 
+pub mod broker;
+
 use std::io::{Cursor, Write};
 
 use cex_core::InstrumentId;

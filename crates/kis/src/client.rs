@@ -6,9 +6,11 @@ use std::time::Duration;
 
 use cex_core::{EquityInstrument, Error, ErrorKind, InstrumentId, Timestamp, Venue, VenueId};
 use cex_runtime::{
-    Bytes, Charge, Clock, Executor, Http, HttpConfig, Limiter, Priority, Query, Request, Rule,
+    Bytes, Charge, Clock, Executor, Failure, Http, HttpConfig, Limiter, Priority, Query, Request,
+    Rule,
 };
 use secrecy::{ExposeSecret, SecretString};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -330,6 +332,39 @@ impl Kis {
                     retried = true;
                 }
                 Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Sends a request that changes something exactly once.
+    pub(crate) async fn mutate(
+        &self,
+        call: Call,
+        priority: Priority,
+        body: &Value,
+    ) -> Result<Bytes, Failure> {
+        let deadline = self.deadline();
+        let transaction = self.transaction(call).map_err(Failure::NotSent)?;
+        let token = self.token(deadline).await.map_err(Failure::NotSent)?;
+        let url = Query::new().url(&self.inner.config.endpoints.rest, call.path);
+        let charges = [Charge::new(self.inner.requests.clone(), 1)];
+        let build = || {
+            let request = Request::post(url).body(body.to_string());
+            Ok(self.authorized(request, transaction, &token))
+        };
+        let executor = &self.inner.executor;
+        let response = executor
+            .mutate(&charges, priority, remaining(deadline), build)
+            .await?;
+        match error::check_change(&response) {
+            Ok(()) => Ok(response.body),
+            Err(failure) => {
+                if let Failure::Rejected(error) = &failure
+                    && error::concerns_token(error)
+                {
+                    self.reject_token(&token);
+                }
+                Err(failure)
             }
         }
     }

@@ -1,11 +1,9 @@
 //! Meaning of error responses.
 
 use cex_core::{Error, ErrorKind};
-use cex_runtime::Response;
+use cex_runtime::{Failure, Response};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-
-use crate::private::Failure;
 
 #[derive(Deserialize)]
 struct Body {

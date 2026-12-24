@@ -4,6 +4,7 @@ mod account;
 mod catalog;
 mod client;
 mod error;
+mod history;
 mod market;
 mod session;
 mod time;

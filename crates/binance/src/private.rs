@@ -3,8 +3,8 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use cex_core::{Error, ErrorKind, OrderTicket, Rejection, SubmitOutcome, Timestamp};
-use cex_runtime::{Bytes, Charge, Priority, Request, SendFailure};
+use cex_core::{Error, ErrorKind, Timestamp};
+use cex_runtime::{Bytes, Charge, Failure, Priority, Query, Request};
 use secrecy::ExposeSecret;
 use serde::Deserialize;
 use tokio::time::{Instant, timeout};
@@ -12,7 +12,6 @@ use tokio::time::{Instant, timeout};
 use crate::client::{Credentials, Usdm};
 use crate::error::{self, decode};
 use crate::sign::sign;
-use cex_runtime::Query;
 
 const RECV_WINDOW_MS: u32 = 5_000;
 /// How often the clock is synchronized while requests are being signed.
@@ -62,27 +61,6 @@ impl Method {
             Self::Post => Request::post(url),
             Self::Put => Request::put(url),
             Self::Delete => Request::delete(url),
-        }
-    }
-}
-
-/// Why a request that changes something was not confirmed.
-#[derive(Debug)]
-pub(crate) enum Failure {
-    NotSent(Error),
-    Rejected(Error),
-    Unknown(Error),
-}
-
-/// Turns the result of a request into an outcome.
-pub(crate) fn outcome<T>(result: Result<T, Failure>, ticket: OrderTicket) -> SubmitOutcome<T> {
-    match result {
-        Ok(value) => SubmitOutcome::Accepted(value),
-        Err(Failure::NotSent(error)) => SubmitOutcome::NotSent(error),
-        Err(Failure::Rejected(error)) => SubmitOutcome::Rejected(Rejection(error)),
-        Err(Failure::Unknown(error)) => {
-            tracing::warn!(%error, "the outcome of an order request is unknown");
-            SubmitOutcome::Unknown(ticket)
         }
     }
 }
@@ -313,10 +291,7 @@ impl Usdm {
             .executor
             .mutate(charges, priority, remaining(deadline), build)
             .await
-            .map_err(|failure| match failure {
-                SendFailure::NotSent(error) => Failure::NotSent(error),
-                SendFailure::Unknown(error) => Failure::Unknown(error),
-            })?;
+            .map_err(Failure::from)?;
         self.observe(&response);
         if (200..300).contains(&response.status) {
             return Ok(response.body);

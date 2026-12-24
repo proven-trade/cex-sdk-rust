@@ -1,7 +1,7 @@
 //! Meaning of responses.
 
 use cex_core::{Error, ErrorKind};
-use cex_runtime::Response;
+use cex_runtime::{Failure, Response};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -34,6 +34,40 @@ pub(crate) fn check(response: &Response) -> Result<(), Error> {
         return Ok(());
     }
     Err(refusal(response.status, body))
+}
+
+/// Like [`check`], for requests that change something. Decides whether an
+/// error proves that nothing happened.
+pub(crate) fn check_change(response: &Response) -> Result<(), Failure> {
+    let Err(error) = check(response) else {
+        return Ok(());
+    };
+    let definite = match error.venue_code.as_deref() {
+        // Without the venue's own format, something in between has answered.
+        None => false,
+        // Success and an error at once.
+        Some(_) if claims_success(response) => false,
+        // The venue itself asks to check whether the request went through, or
+        // lost contact with the system behind it.
+        Some(
+            "EGW00001" | "EGW00002" | "EGW00202" | "EGW00203" | "EGW00300" | "EGW00301"
+            | "EGW00302",
+        ) => false,
+        // Errors between its systems, except for complaints about the input.
+        Some(code) if code.starts_with("OPSQ") => {
+            code.starts_with("OPSQ2") || code.starts_with("OPSQ999")
+        }
+        Some(_) => true,
+    };
+    Err(match definite {
+        true => Failure::Rejected(error),
+        false => Failure::Unknown(error),
+    })
+}
+
+fn claims_success(response: &Response) -> bool {
+    let body: Body = serde_json::from_slice(&response.body).unwrap_or_default();
+    body.rt_cd.as_deref() == Some("0")
 }
 
 /// Classifies a response that is known to be an error.

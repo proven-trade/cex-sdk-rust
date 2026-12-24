@@ -7,13 +7,12 @@ use cex_core::{
     PreparedOrder, Price, Qty, Side, SubmitOutcome, TicketAction, TimeInForce, Timestamp,
     ValidationError,
 };
-use cex_runtime::Priority;
+use cex_runtime::{Failure, Priority, Query, outcome};
 use serde::Deserialize;
 
 use crate::client::Usdm;
 use crate::error::decode;
-use crate::private::{Failure, Method, outcome};
-use cex_runtime::Query;
+use crate::private::Method;
 
 const ORDER: &str = "/fapi/v1/order";
 /// Most fills Binance returns at once.

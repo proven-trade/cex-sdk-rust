@@ -7,6 +7,7 @@ mod clock;
 mod exec;
 mod http;
 mod limit;
+mod outcome;
 mod query;
 pub mod ws;
 
@@ -15,4 +16,5 @@ pub use clock::Clock;
 pub use exec::Executor;
 pub use http::{Http, HttpConfig, Request, Response, SendFailure};
 pub use limit::{Charge, Limiter, Priority, Rule};
+pub use outcome::{Failure, outcome};
 pub use query::Query;

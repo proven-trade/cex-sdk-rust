@@ -7,7 +7,7 @@ use cex_runtime::{Priority, Query};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
-use crate::client::{Call, Kis};
+use crate::client::{Account, Call, Kis};
 use crate::error::decode;
 
 const BALANCE: Call = Call {
@@ -62,12 +62,16 @@ struct PowerOutput {
 }
 
 impl Kis {
-    /// Starts a query about the account.
-    pub(crate) fn account_query(&self) -> Result<Query, Error> {
-        let account = self.inner.config.account.as_ref().ok_or_else(|| {
+    pub(crate) fn account(&self) -> Result<&Account, Error> {
+        self.inner.config.account.as_ref().ok_or_else(|| {
             let message = "this needs an account in the settings";
             Error::new(ErrorKind::Validation, message)
-        })?;
+        })
+    }
+
+    /// Starts a query about the account.
+    pub(crate) fn account_query(&self) -> Result<Query, Error> {
+        let account = self.account()?;
         Ok(Query::new()
             .with("CANO", &account.number)
             .with("ACNT_PRDT_CD", &account.product))
