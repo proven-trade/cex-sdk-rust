@@ -27,7 +27,10 @@ async fn exact_decimals_and_empty_levels() {
     let client = bithumb::Spot::new(config(&server)).unwrap();
     let pair = client.instrument("KRW-BTC").await.unwrap();
     assert_eq!((&*pair.base, &*pair.quote), ("BTC", "KRW"));
-    assert_eq!(pair.round_qty("1".parse().unwrap(), Rounding::Floor), None);
+    assert_eq!(
+        pair.round_qty("1.000000009".parse().unwrap(), Rounding::Floor),
+        Some("1".parse().unwrap())
+    );
     let book = client.order_book(&pair.id, 1).await.unwrap();
     assert_eq!(book.bids.len(), 1);
     assert_eq!(book.bids[0].qty.to_string(), "0.00000001");

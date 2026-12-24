@@ -59,11 +59,12 @@ impl Instrument for SpotInstrument {
             if !is_multiple(price.get(), tick.get()) {
                 return Err(ValidationError::PriceIncrement { price, tick });
             }
+            let value = price
+                .get()
+                .checked_mul(qty.get())
+                .ok_or_else(|| ValidationError::Other("spot order value overflow".into()))?;
             if let Some(min) = self.min_notional
-                && price
-                    .get()
-                    .checked_mul(qty.get())
-                    .is_some_and(|value| value < min.get())
+                && value < min.get()
             {
                 return Err(ValidationError::MinNotional { min });
             }

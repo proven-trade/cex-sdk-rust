@@ -7,6 +7,8 @@ use cex_runtime::{
 use serde_json::Value;
 use std::{marker::PhantomData, sync::Arc, time::Duration};
 
+mod auth;
+pub use auth::Credentials;
 pub mod v3;
 pub mod wire;
 pub mod won;
@@ -73,12 +75,14 @@ pub trait Exchange: Send + Sync + 'static {
 /// Spot client. Clones share the same connection pool and rate limits.
 pub struct Client<E> {
     inner: Arc<Transport>,
+    auth: Option<Arc<auth::Session>>,
     exchange: PhantomData<E>,
 }
 impl<E> Clone for Client<E> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
+            auth: self.auth.clone(),
             exchange: PhantomData,
         }
     }
@@ -179,6 +183,7 @@ impl<E: Exchange> Client<E> {
         };
         Ok(Self {
             inner: Arc::new(inner),
+            auth: None,
             exchange: PhantomData,
         })
     }

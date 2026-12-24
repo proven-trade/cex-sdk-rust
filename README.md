@@ -39,7 +39,7 @@ async fn buy<V: OrderEntry>(venue: &V, instrument: &V::Instrument, price: Price,
 
 ## 현물 시세
 
-현물 15곳에서 `InstrumentCatalog`와 `MarketData`로 종목 목록, 현재가, 호가, 최근 체결, 캔들을 조회한다. API 키는 필요 없다. 현물 주문·계좌·WebSocket은 지원하지 않는다. 기존 Binance 선물은 `binance` 기능을 그대로 쓴다.
+현물 15곳에서 `InstrumentCatalog`와 `MarketData`로 종목 목록, 현재가, 호가, 최근 체결, 캔들을 조회한다. API 키는 필요 없다. 업비트와 빗썸은 [원화 주문과 계좌 조회](#업비트빗썸-원화-주문)도 지원한다. 기존 Binance 선물은 `binance` 기능을 그대로 쓴다.
 
 | 기관 | feature | 클라이언트 | 예시 코드 |
 |---|---|---|---|
@@ -72,9 +72,29 @@ async fn quote() -> Result<(), Error> {
 ```
 
 - `instrument`는 전체 목록에서 해당 코드를 찾는다. 반복 조회할 때는 `id`를 재사용한다. 종목 코드가 같아도 다른 기관이나 상품의 ID를 넣으면 요청 전에 거절한다.
-- `SpotInstrument`의 `ticks`, `step`, `min_qty`, `min_notional`은 공개 목록에 있는 범위에서 제공한다. 수량 단위가 없거나 지정가의 호가 단위가 없으면 `check`는 오류를 반환한다.
+- `SpotInstrument`의 `ticks`, `step`, `min_qty`, `min_notional`은 거래소가 공개한 범위에서 제공한다. 수량 단위가 없거나 지정가의 호가 단위가 없으면 `check`는 오류를 반환한다.
 - 호가는 최우선부터, 최근 체결은 최신순, 캔들은 과거순이다. `before`는 캔들 시작 시각 기준이며 해당 시각을 제외한다. 일봉 경계와 조회 상한은 거래소마다 다르다. Kraken과 HTX는 최근 데이터 범위 밖의 과거 조회를 `Unsupported`로 반환한다.
 - 기본 설정으로 모든 기관이 활성화된다. 일부만 사용하려면 의존성에 `default-features = false, features = ["upbit", "ls"]`처럼 지정한다.
+
+## 업비트·빗썸 원화 주문
+
+`Spot::authenticated(config, credentials)`로 계좌를 연결한다. 서명한 요청은 설정된 REST 주소로 전송되므로 신뢰하는 주소만 사용한다. 주문을 전송하지 않고 잔액을 확인하는 예시다.
+
+```rust
+use cex_sdk::{AccountRead, Error, InstrumentCatalog, Money, upbit};
+
+async fn available(key: String, secret: String) -> Result<Money, Error> {
+    let keys = upbit::Credentials::new(key, secret);
+    let client = upbit::Spot::authenticated(Default::default(), keys)?;
+    let btc = client.instrument("KRW-BTC").await?;
+    client.buying_power(&btc.id).await
+}
+```
+
+- 빗썸은 위 코드에서 `upbit`를 `bithumb`으로 바꾼다. `balances()`의 총액은 사용 가능액과 잠긴 잔고의 합이다. `buying_power`는 수수료 차감 전 결제 통화의 사용 가능액이다.
+- [업비트](https://docs.upbit.com/kr/docs/krw-market-info)와 [빗썸](https://support.bithumb.com/hc/ko/articles/51036972377241)의 원화 호가 규칙을 적용한다. `OrderEntry`는 원화 마켓의 지정가 주문만 받는다. 수량은 코인 단위, 매수는 `Open`, 매도는 `Reduce`, 주문 조건은 `Resting` 또는 `Gtc`다.
+- `prepare`에서 고객 주문 ID를 만든다. 전송 전에 티켓을 저장하고 응답이 유실되면 같은 계좌에서 `lookup`으로 확인한다. 취소 접수 후에는 `order(&reference)`로 최종 상태를 확인한다.
+- `open_orders(Some(&id))`는 대기 주문을 페이지 끝까지 읽는다. `order_fills(&reference)`는 해당 주문의 체결을 조회한다. 종목별 전체 체결 이력과 개인 WebSocket은 지원하지 않는다.
 
 ## 주문에서 알아 둘 것
 
@@ -105,7 +125,7 @@ async fn quote() -> Result<(), Error> {
 
 - **실전과 모의투자가 REST 주소를 공유한다. 실제 계좌는 앱키가 정한다.** `Environment::Paper`에는 반드시 모의투자 키를 넣는다. SDK의 환경 구분은 종목 ID, 주문 참조와 토큰 캐시를 분리하며, 실전 키를 모의투자 키로 바꾸지 않는다.
 - `ls::Ls`와 `dbsec::DbSec`은 종목·시세 조회, 보유 종목(`PositionRead`), KRX 현금 주문·취소(`OrderEntry`), 정정(`OrderAmend`)을 지원한다. 지정가·시장가를 당일 조건으로만 받는다. 신용, NXT, SOR, 실시간 구독, 예수금 및 개별 체결 이력 조회는 지원하지 않는다.
-- `order(&order_ref)`와 `open_orders(&instrument_id)`는 각 클라이언트에 있는 당일 조회 메서드다. 별도 체결 목록이 필요한 `OrderQuery`는 구현하지 않았다. 정정·취소 전 당일 잔량을 확인하며, 전일 주문이나 다른 앱키의 주문 참조는 거절한다.
+- `order(&order_ref)`와 `open_orders(&instrument_id)`는 각 클라이언트에 있는 당일 조회 메서드다. 별도 체결 목록이 필요한 `OrderQuery`는 구현하지 않았다. 정정·취소 전 당일 잔량을 확인하며, 전일 주문이나 다른 앱키의 주문 참조는 거절한다. 주문을 준비한 앱키와 전송하는 앱키도 같아야 한다.
 - 응답이 불명확하면 `Unknown`이다. 같은 앱키로 당일에 `lookup`을 호출한다. 조회 오류나 `NotFound`만 보고 재주문하지 않는다. 종목 목록의 거래 정지 여부와 실계좌 주문 응답 코드는 실서버에서 확인하지 못했다.
 - 한 앱키에 클라이언트를 하나 생성하고 복제해 쓴다. 프로세스를 자주 다시 시작하면 `config.store`에 `FileStore`를 지정한다. 토큰 파일은 암호화하지 않으므로 별도의 보호된 디렉터리를 쓴다.
 
@@ -120,6 +140,7 @@ async fn quote() -> Result<(), Error> {
 | KIS 종목 목록 파일 | O | O |
 | KIS 토큰, 시세, 잔고, 주문, 실시간 | O | 미확인 |
 | 키움 전체 | O | 미확인 |
+| 업비트·빗썸 계좌와 주문 | O | 미확인 |
 | 현물 15곳의 공개 REST | 현재가 전부, 나머지 일부 | 예시 종목 15개 |
 | LS·DB 종목·시세·보유 종목·주문·정정·취소·응답 유실 | O | 미확인 |
 

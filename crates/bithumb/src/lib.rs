@@ -1,15 +1,18 @@
 //! Bithumb spot markets.
 
 use cex_core::*;
-pub use cex_spot::Config;
 use cex_spot::won;
 use cex_spot::{Client, Exchange, Transport};
+pub use cex_spot::{Config, Credentials};
 use serde_json::Value;
 
-/// Public spot market client.
+/// Spot market client with optional account and order access.
 pub type Spot = Client<Api>;
 /// Exchange-specific REST format.
 pub struct Api;
+impl won::Krw for Api {
+    const API: won::Protocol = won::Protocol::Bithumb;
+}
 impl Exchange for Api {
     const ID: &'static str = "bithumb-spot";
     const URL: &'static str = "https://api.bithumb.com";
@@ -18,7 +21,7 @@ impl Exchange for Api {
         v.get("error").is_none()
     }
     async fn catalog(t: &Transport) -> Result<Vec<SpotInstrument>, Error> {
-        won::catalog(t).await
+        won::catalog(t, <Self as won::Krw>::API).await
     }
     async fn ticker(t: &Transport, id: &InstrumentId) -> Result<Ticker, Error> {
         won::ticker(t, id).await

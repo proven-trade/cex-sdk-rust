@@ -60,6 +60,9 @@ cex-runtime.workspace = true
 cex-upbit = { workspace = true, optional = true }
 
 [dev-dependencies]
+base64.workspace = true
+hmac.workspace = true
+sha2.workspace = true
 cex-krx.workspace = true
 cex-book.workspace = true
 cex-testkit.workspace = true
@@ -101,6 +104,10 @@ required-features = ["upbit", "bithumb", "bybit", "kucoin", "coinone"]
 [[example]]
 name = "broker_quotes"
 required-features = ["ls", "dbsec"]
+
+[[test]]
+name = "won"
+required-features = ["upbit", "bithumb"]
 
 [lints]
 workspace = true
