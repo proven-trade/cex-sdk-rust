@@ -475,3 +475,25 @@ async fn finds_an_order_when_the_list_starts_after_its_number() {
     let order = client.order(&ack.order).await.unwrap();
     assert_eq!(order.reference, ack.order);
 }
+
+/// What a partial cancellation leaves is still on the book.
+#[tokio::test]
+async fn keeps_what_a_partial_cancellation_leaves() {
+    let (broker, client) = broker().await;
+    let ack = placed(&client).await;
+    accepted(client.cancel(&ack.order).await);
+    for (requested, confirmed, filled, rest, status) in [
+        (3, 3, 0, 10, OrderStatus::Accepted),
+        (3, 3, 4, 6, OrderStatus::PartiallyFilled),
+        // Less was left than requested.
+        (10, 3, 0, 10, OrderStatus::Accepted),
+        (3, 0, 0, 10, OrderStatus::Accepted),
+        (3, 3, 7, 3, OrderStatus::Canceled),
+        (0, 0, 4, 6, OrderStatus::Canceled),
+    ] {
+        broker.edit(2, |row| (row.qty, row.confirmed) = (requested, confirmed));
+        broker.edit(1, |row| (row.filled, row.rest) = (filled, rest));
+        let order = client.order(&ack.order).await.unwrap();
+        assert_eq!(order.status, status, "{requested} {confirmed} {filled}");
+    }
+}

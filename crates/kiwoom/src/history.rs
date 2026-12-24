@@ -1,11 +1,12 @@
 //! Order history, the venue's only source for the state of an order.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use cex_core::{Error, OrderKind, Price, Qty, Side};
 use cex_krx::history::{Change, Row, Rows};
 use cex_krx::{Date, Exchange};
 use cex_runtime::Priority;
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::time::Instant;
@@ -101,23 +102,26 @@ impl Wire {
     fn confirmed_change(&self) -> Option<(String, Option<Qty>)> {
         let original = order_number(&self.ori_ord)?;
         let confirmed = self.mdfy_cncl.contains("확인") && !self.acpt_tp.contains("거부");
-        let size = self.ord_qty.max(qty(&self.cnfm_qty)?);
+        // Less can have been left than was requested.
+        let size = qty(&self.cnfm_qty)?;
+        let size = if size > Qty::ZERO { size } else { self.ord_qty };
         confirmed.then_some((original, Some(size).filter(|size| *size > Qty::ZERO)))
     }
 }
 
-/// Corrects orders that still show what a change has taken from them. Whether
+/// Corrects orders that still show what changes have taken from them. Whether
 /// the venue reduces the rest of the original is not documented, but the parts
 /// of an order cannot be more than the whole.
-fn settle(rows: &mut [Row], changes: &[(Date, String, Option<Qty>)]) {
+fn settle(rows: &mut [Row], changes: Vec<(Date, String, Option<Qty>)>) {
+    let mut taken: HashMap<(Date, String), Decimal> = HashMap::new();
     for (date, original, size) in changes {
-        let mut originals = rows.iter_mut();
-        let row = originals.find(|row| row.date == *date && row.number == *original);
-        if let Some(row) = row
-            && size
-                .is_none_or(|size| row.filled.get() + row.rest.get() + size.get() > row.qty.get())
-        {
-            row.rest = Qty::ZERO;
+        let size = size.map_or(Decimal::from(i64::MAX), Qty::get);
+        *taken.entry((date, original)).or_default() += size;
+    }
+    for row in rows {
+        if let Some(taken) = taken.get(&(row.date, row.number.clone())) {
+            let left = row.qty.get() - row.filled.get() - taken;
+            row.rest = row.rest.min(Qty::new(left.max(Decimal::ZERO)));
         }
     }
 }
@@ -227,7 +231,7 @@ impl Kiwoom {
                 date = date.plus(1);
             }
         }
-        settle(&mut rows, &changes);
+        settle(&mut rows, changes);
         rows.sort_by(|a, b| (a.date, &a.number).cmp(&(b.date, &b.number)));
         Ok(Rows::new(rows, self.today()))
     }
