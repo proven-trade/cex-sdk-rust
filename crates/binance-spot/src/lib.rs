@@ -63,3 +63,5 @@ impl Exchange for Api {
         v3::candles(t, id, r, interval(r.interval)?).await
     }
 }
+
+mod stream;

@@ -79,3 +79,5 @@ impl Exchange for Api {
         v3::candles(t, id, r, unit).await
     }
 }
+
+mod stream;

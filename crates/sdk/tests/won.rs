@@ -316,3 +316,122 @@ async fn never_guess_execution_from_an_error_or_inconsistent_receipt() {
         assert_eq!(server.requests_to("POST", "/v1/orders").len(), 1);
     }
 }
+
+fn stream_config(server: &MockServer) -> upbit::Config {
+    upbit::Config {
+        ws: Some(server.url().replace("http:", "ws:")),
+        ..config(server)
+    }
+}
+
+fn book_event(code: &str) -> String {
+    json!({"type":"orderbook","code":code,"timestamp":123,
+        "orderbook_units":[{"ask_price":"24","ask_size":"1","bid_price":"20","bid_size":"0"},
+            {"ask_price":"22","ask_size":"0.32","bid_price":"21","bid_size":"6.0"}]
+    })
+    .to_string()
+}
+const EXECUTION: &str = r#"{"type":"trade","code":"KRW-BTC","trade_timestamp":1700000000000,"trade_price":21,"trade_volume":0.00000001,"sequential_id":12345678912345678912,"ask_bid":"BID"}"#;
+async fn event(stream: &mut EventStream<MarketEvent>) -> MarketEvent {
+    use futures_util::StreamExt;
+    tokio::time::timeout(std::time::Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn stream_waits_for_all_channels_and_restores_the_subscription_after_a_gap() {
+    let server = MockServer::start(|_| Reply::Drop).await;
+    let client = upbit::Spot::authenticated(stream_config(&server), keys()).unwrap();
+    let id = InstrumentId::new(client.id(), "KRW-BTC");
+    let opened = tokio::spawn(async move {
+        client
+            .market_events(&[id], &[MarketChannel::Book, MarketChannel::Trades])
+            .await
+    });
+    let mut socket = server.accept().await;
+    assert!(socket.request.header("authorization").is_none());
+    let sub: Value = serde_json::from_str(&socket.receive().await.unwrap()).unwrap();
+    assert_eq!(sub[1], json!({"type":"orderbook","codes":["KRW-BTC"]}));
+    assert_eq!(sub[2], json!({"type":"trade","codes":["KRW-BTC"]}));
+    socket.send(book_event("KRW-BTC")).await;
+    tokio::task::yield_now().await;
+    assert!(!opened.is_finished());
+    socket.send(EXECUTION).await;
+    let mut stream = opened.await.unwrap().unwrap();
+    let MarketEvent::Book(book) = event(&mut stream).await else {
+        panic!("book")
+    };
+    assert_eq!(book.bids.len(), 1);
+    assert_eq!(book.asks[0].price, "22".parse().unwrap());
+    let MarketEvent::Trade(t) = event(&mut stream).await else {
+        panic!("trade")
+    };
+    assert_eq!(t.id.as_deref(), Some("12345678912345678912"));
+    assert_eq!(t.qty, "0.00000001".parse().unwrap());
+    assert_eq!(t.taker, Some(Side::Buy));
+    socket.send(book_event("KRW-ETH")).await;
+    assert!(matches!(
+        event(&mut stream).await,
+        MarketEvent::Gap {
+            reason: GapReason::Undecodable,
+            ..
+        }
+    ));
+    assert!(matches!(
+        event(&mut stream).await,
+        MarketEvent::Gap {
+            reason: GapReason::Disconnected,
+            ..
+        }
+    ));
+    let mut next = server.accept().await;
+    let again: Value = serde_json::from_str(&next.receive().await.unwrap()).unwrap();
+    assert_ne!(again[0]["ticket"], sub[0]["ticket"]);
+    assert_eq!(
+        &again.as_array().unwrap()[1..],
+        &sub.as_array().unwrap()[1..]
+    );
+    next.send(EXECUTION).await;
+    next.send(book_event("KRW-BTC")).await;
+    assert!(matches!(
+        event(&mut stream).await,
+        MarketEvent::Gap {
+            reason: GapReason::Reconnected,
+            ..
+        }
+    ));
+    assert!(matches!(event(&mut stream).await, MarketEvent::Trade(_)));
+    assert!(matches!(event(&mut stream).await, MarketEvent::Book(_)));
+}
+
+#[tokio::test]
+async fn bad_subscriptions_fail_locally_and_venue_refusals_are_terminal() {
+    let server = MockServer::start(|_| Reply::Drop).await;
+    let client = bithumb::Spot::new(stream_config(&server)).unwrap();
+    let id = InstrumentId::new(client.id(), "KRW-BTC");
+    let book = MarketChannel::Book;
+    for (ids, channels) in [
+        (vec![], vec![book]),
+        (vec![id.clone()], vec![]),
+        (vec![id.clone(), id.clone()], vec![book]),
+        (vec![id.clone()], vec![book, book]),
+        (
+            vec![InstrumentId::new(VenueId::new("upbit-spot"), "KRW-BTC")],
+            vec![book],
+        ),
+    ] {
+        assert!(
+            matches!(client.market_events(&ids,&channels).await,Err(e) if e.kind==ErrorKind::Validation)
+        );
+    }
+    assert!(server.requests().is_empty());
+    let opened = tokio::spawn(async move { client.market_events(&[id], &[book]).await });
+    let mut socket = server.accept().await;
+    socket.receive().await.unwrap();
+    socket.send(r#"{"error":{"name":"INVALID_PARAM"}}"#).await;
+    assert!(matches!(opened.await.unwrap(),Err(e) if e.kind==ErrorKind::Validation));
+    assert_eq!(server.requests().len(), 1);
+}

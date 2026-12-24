@@ -43,10 +43,12 @@ cex-upbit = { path = "crates/upbit" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 encoding_rs = "0.8"
 fastrand = "2"
+flate2 = "1"
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hmac = "0.13"
 proptest = "1.12"
+prost = "0.14"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rust_decimal = { version = "1.43", default-features = false, features = ["std", "serde-str"] }
 rust_decimal_macros = "1.40"

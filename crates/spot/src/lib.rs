@@ -9,6 +9,7 @@ use std::{marker::PhantomData, sync::Arc, time::Duration};
 
 mod auth;
 pub use auth::Credentials;
+pub mod stream;
 pub mod v3;
 pub mod wire;
 pub mod won;
@@ -18,6 +19,8 @@ pub mod won;
 pub struct Config {
     /// Override the REST base URL for a proxy or test server.
     pub rest: Option<String>,
+    /// Optional public WebSocket endpoint override.
+    pub ws: Option<String>,
     /// Local bind address, connection timeout and response size limit.
     pub http: HttpConfig,
     /// Total time allowed for a request and a possible read retry.
@@ -27,6 +30,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             rest: None,
+            ws: None,
             http: HttpConfig::default(),
             timeout: Duration::from_secs(10),
         }
@@ -97,6 +101,8 @@ pub struct Transport {
     success: fn(&Value) -> bool,
     venue: VenueId,
     clock: Clock,
+    ws: Option<String>,
+    socket: cex_runtime::ws::WsConfig,
 }
 impl Transport {
     /// Current UTC timestamp.
@@ -173,6 +179,12 @@ impl<E: Exchange> Client<E> {
             },
         );
         let inner = Transport {
+            ws: config.ws,
+            socket: cex_runtime::ws::WsConfig {
+                local_ip: config.http.local_ip,
+                connect_timeout: config.http.connect_timeout,
+                ..Default::default()
+            },
             executor: Executor::new(Http::new(config.http)?, limiter),
             charge: Charge::new(key, 1),
             url: config.rest.unwrap_or_else(|| E::URL.into()),
@@ -239,18 +251,7 @@ impl<E: Exchange> MarketData for Client<E> {
     async fn order_book(&self, id: &InstrumentId, depth: usize) -> Result<OrderBook, Error> {
         self.validate(id, depth)?;
         let mut book = E::book(&self.inner, id, depth).await?;
-        for levels in [&mut book.bids, &mut book.asks] {
-            // Empty levels in a full snapshot carry no liquidity.
-            levels.retain(|level| level.qty != Qty::ZERO);
-            if levels
-                .iter()
-                .any(|l| l.price <= Price::ZERO || l.qty <= Qty::ZERO)
-            {
-                return Err(wire::invalid());
-            }
-        }
-        book.bids.sort_by_key(|l| std::cmp::Reverse(l.price));
-        book.asks.sort_by_key(|l| l.price);
+        normalize_book(&mut book)?;
         book.bids.truncate(depth);
         book.asks.truncate(depth);
         Ok(book)
@@ -292,4 +293,20 @@ impl<E: Exchange> MarketData for Client<E> {
         rows.drain(..rows.len().saturating_sub(r.limit));
         Ok(rows)
     }
+}
+
+fn normalize_book(book: &mut OrderBook) -> Result<(), Error> {
+    for levels in [&mut book.bids, &mut book.asks] {
+        // Empty levels in a full snapshot carry no liquidity.
+        levels.retain(|level| level.qty != Qty::ZERO);
+        if levels
+            .iter()
+            .any(|l| l.price <= Price::ZERO || l.qty <= Qty::ZERO)
+        {
+            return Err(wire::invalid());
+        }
+    }
+    book.bids.sort_by_key(|l| std::cmp::Reverse(l.price));
+    book.asks.sort_by_key(|l| l.price);
+    Ok(())
 }

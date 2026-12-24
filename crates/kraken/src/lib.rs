@@ -101,3 +101,5 @@ impl Exchange for Api {
         recent_window(bars, r.before)
     }
 }
+
+mod stream;

@@ -9,7 +9,7 @@
 | 키움증권 | 국내 주식·ETF | `cex-kiwoom` | `kiwoom` |
 | LS증권 | KRX 주식·ETF | `cex-ls` | `ls` |
 | DB금융투자(DB증권) | KRX 주식·ETF | `cex-dbsec` | `dbsec` |
-| [암호화폐 거래소 15곳](#현물-시세) | 현물 공개 시세 | `cex-spot` 공통 코드와 기관별 crate | 아래 표 참고 |
+| [암호화폐 거래소 15곳](#현물-시세) | 현물 공개 시세·실시간 구독, 업비트·빗썸 원화 주문 | `cex-spot` 공통 코드와 기관별 crate | 아래 표 참고 |
 
 기관마다 할 수 있는 일을 trait으로 구현한다. trait에 맞춰 쓴 코드는 그 기능이 있는 모든 기관에서 그대로 동작하고, 없는 기능(예: KIS의 레버리지)을 쓰면 컴파일되지 않는다.
 
@@ -76,6 +76,24 @@ async fn quote() -> Result<(), Error> {
 - 호가는 최우선부터, 최근 체결은 최신순, 캔들은 과거순이다. `before`는 캔들 시작 시각 기준이며 해당 시각을 제외한다. 일봉 경계와 조회 상한은 거래소마다 다르다. Kraken과 HTX는 최근 데이터 범위 밖의 과거 조회를 `Unsupported`로 반환한다.
 - 기본 설정으로 모든 기관이 활성화된다. 일부만 사용하려면 의존성에 `default-features = false, features = ["upbit", "ls"]`처럼 지정한다.
 
+### 실시간 호가와 체결
+
+현물 15곳에서 `MarketStream`을 지원한다. `market_events`는 요청한 종목과 채널이 모두 확인된 뒤 반환한다. 호가는 매번 새 스냅샷으로 교체한다. 구독 시작과 재연결 시 최근 체결이 반복될 수 있다. 거래소가 제공하는 체결 ID를 종목별로 비교해 중복을 확인한다. `MarketEvent::Gap`이 오면 누락 구간을 REST로 확인한다.
+
+```rust
+use cex_sdk::{Error, EventStream, InstrumentId, MarketChannel, MarketEvent, MarketStream, Venue, upbit};
+
+async fn live() -> Result<EventStream<MarketEvent>, Error> {
+    let client = upbit::Spot::new(Default::default())?;
+    let btc = InstrumentId::new(client.id(), "KRW-BTC");
+    client.market_events(&[btc], &[MarketChannel::Book, MarketChannel::Trades]).await
+}
+```
+
+- Bybit·Kraken·Coinbase는 최우선 매수·매도 호가를 제공한다. Coinbase의 호가는 `ticker`가 갱신될 때 수신한다.
+- Binance·Bitget·OKX·Gate.io·KuCoin·MEXC는 5단계, Crypto.com은 10단계다. 나머지 거래소는 각 채널의 기본 깊이를 쓴다.
+- Kraken은 REST 종목 목록으로 WebSocket용 코드를 찾는다. HTX의 gzip과 MEXC의 Protobuf 메시지는 어댑터에서 해석한다.
+
 ## 업비트·빗썸 원화 주문
 
 `Spot::authenticated(config, credentials)`로 계좌를 연결한다. 서명한 요청은 설정된 REST 주소로 전송되므로 신뢰하는 주소만 사용한다. 주문을 전송하지 않고 잔액을 확인하는 예시다.
@@ -141,6 +159,7 @@ async fn available(key: String, secret: String) -> Result<Money, Error> {
 | KIS 토큰, 시세, 잔고, 주문, 실시간 | O | 미확인 |
 | 키움 전체 | O | 미확인 |
 | 업비트·빗썸 계좌와 주문 | O | 미확인 |
+| 현물 15곳의 공개 WebSocket | 공통 재연결·오류 처리 | 예시 종목 15개의 호가·체결 |
 | 현물 15곳의 공개 REST | 현재가 전부, 나머지 일부 | 예시 종목 15개 |
 | LS·DB 종목·시세·보유 종목·주문·정정·취소·응답 유실 | O | 미확인 |
 
@@ -148,6 +167,7 @@ async fn available(key: String, secret: String) -> Result<Money, Error> {
 
 ```sh
 cargo run -p cex-sdk --example spot_quotes
+CEX_SPOT_SOAK_SECONDS=75 cargo test -p cex-sdk --test spot_live -- --ignored --test-threads=15
 LS_PAPER_APP_KEY=... LS_PAPER_APP_SECRET=... \
     cargo run -p cex-sdk --example broker_quotes -- ls
 DBSEC_PAPER_APP_KEY=... DBSEC_PAPER_APP_SECRET=... \

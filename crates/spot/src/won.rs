@@ -170,3 +170,49 @@ pub async fn candles(
         })
         .collect()
 }
+
+impl<E: Krw> crate::stream::Streaming for E {
+    const WS: &'static str = match E::API {
+        Protocol::Upbit => "wss://api.upbit.com/websocket/v1",
+        Protocol::Bithumb => "wss://ws-api.bithumb.com/websocket/v1",
+    };
+    fn subscribe(
+        symbols: &[String],
+        channels: &[MarketChannel],
+        _: Timestamp,
+    ) -> Result<Vec<serde_json::Value>, Error> {
+        use serde_json::json;
+        let mut args = vec![json!({"ticket":uuid::Uuid::new_v4().to_string()})];
+        for c in channels {
+            let name = match c {
+                MarketChannel::Book => "orderbook",
+                MarketChannel::Trades => "trade",
+                _ => return Err(crate::stream::refused()),
+            };
+            args.push(json!({"type":name,"codes":symbols}));
+        }
+        args.push(json!({"format":"DEFAULT"}));
+        Ok(vec![serde_json::Value::Array(args)])
+    }
+    fn message(feed: &mut crate::stream::Feed, v: &serde_json::Value) -> Result<(), Error> {
+        if v.get("error").is_some() {
+            return Err(crate::stream::refused());
+        }
+        if v["status"] == "UP" {
+            return Ok(());
+        }
+        let id = feed.id(text(&v["code"])?)?;
+        match text(&v["type"])? {
+            "orderbook" => feed.book(decode_book(&id, v)?),
+            "trade" => feed.trade(trade(
+                &id,
+                &v["sequential_id"],
+                &v["trade_price"],
+                &v["trade_volume"],
+                ms(&v["trade_timestamp"])?,
+                side(&v["ask_bid"]),
+            )?),
+            _ => Err(invalid()),
+        }
+    }
+}

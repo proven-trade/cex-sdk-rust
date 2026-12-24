@@ -100,3 +100,5 @@ impl Exchange for Api {
         rows(&v["data"])?.iter().map(kline).collect()
     }
 }
+
+mod stream;

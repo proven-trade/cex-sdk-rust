@@ -19,6 +19,7 @@ hmac.workspace = true
 secrecy.workspace = true
 sha2.workspace = true
 uuid.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true
