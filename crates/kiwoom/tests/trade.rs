@@ -497,3 +497,17 @@ async fn keeps_what_a_partial_cancellation_leaves() {
         assert_eq!(order.status, status, "{requested} {confirmed} {filled}");
     }
 }
+
+/// New orders can move others to the next page while it is being fetched.
+#[tokio::test]
+async fn counts_a_repeated_cancellation_once() {
+    let (broker, client) = broker().await;
+    let ack = placed(&client).await;
+    accepted(client.cancel(&ack.order).await);
+    placed(&client).await;
+    broker.edit(1, |row| row.rest = 10);
+    broker.edit(2, |row| (row.qty, row.confirmed) = (5, 5));
+    broker.overlap_pages();
+    let order = client.order(&ack.order).await.unwrap();
+    assert_eq!(order.status, OrderStatus::Accepted);
+}

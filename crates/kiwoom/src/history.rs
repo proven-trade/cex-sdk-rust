@@ -220,9 +220,10 @@ impl Kiwoom {
                 .flat_map(|page| page.acnt_ord_cntr_prps_dtl);
             for wire in wires {
                 let change = wire.confirmed_change();
-                changes.extend(change.map(|(original, size)| (date, original, size)));
                 let row = self.row(date, wire)?;
+                // Pages can overlap when new orders arrive.
                 if seen.insert((date, row.number.clone())) {
+                    changes.extend(change.map(|(original, size)| (date, original, size)));
                     rows.push(row);
                 }
             }

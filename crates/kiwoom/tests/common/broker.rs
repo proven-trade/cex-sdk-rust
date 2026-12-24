@@ -41,6 +41,7 @@ struct State {
     rows: Vec<Row>,
     fault: Option<Fault>,
     excludes_first: bool,
+    overlaps: bool,
 }
 
 pub struct Broker {
@@ -85,6 +86,11 @@ impl Broker {
     /// Lists only orders after the requested number.
     pub fn exclude_first_number(&self) {
         self.state.lock().unwrap().excludes_first = true;
+    }
+
+    /// Repeats the last row of a page on the next one.
+    pub fn overlap_pages(&self) {
+        self.state.lock().unwrap().overlaps = true;
     }
 
     pub fn row_count(&self) -> usize {
@@ -201,10 +207,11 @@ fn history(state: &State, body: &Value, key: Option<&str>) -> Reply {
             })
         })
         .collect();
+    let step = if state.overlaps { 1 } else { 2 };
     let more = listed.len() > skip + 2;
     let page: Vec<_> = listed.into_iter().skip(skip).take(2).collect();
     let body = json!({"acnt_ord_cntr_prps_dtl": page, "return_code": 0, "return_msg": ""});
     Reply::new(200, body.to_string())
         .header("cont-yn", if more { "Y" } else { "N" })
-        .header("next-key", &(skip + 2).to_string())
+        .header("next-key", &(skip + step).to_string())
 }
