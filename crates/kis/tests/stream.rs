@@ -11,7 +11,7 @@ use cex_core::{
     OrderEvent, OrderEvents, OrderStatus, Side,
 };
 use cex_kis::{Environment, Kis};
-use cex_testkit::mock::{MockServer, MockSocket, Reply};
+use cex_testkit::mock::{MockRequest, MockServer, MockSocket, Reply};
 use common::{config, ok, samsung, venue};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -478,6 +478,17 @@ async fn missing_confirmations_cause_a_reconnect() {
     assert_eq!(next(&mut second).await, gap(GapReason::Reconnected));
 }
 
+fn history_row(request: &MockRequest, filled: &str, rest: &str) -> String {
+    let row = json!({
+        "ord_dt": request.param("INQR_STRT_DT").unwrap(), "ord_gno_brno": "91252",
+        "odno": "0000000005", "orgn_odno": "", "sll_buy_dvsn_cd": "02", "pdno": "005930",
+        "ord_qty": "4", "ord_unpr": "70000", "ord_tmd": "100000", "tot_ccld_qty": filled,
+        "avg_prvs": "70000", "cncl_yn": "N", "ord_dvsn_cd": "00", "cncl_cfrm_qty": "0",
+        "rmn_qty": rest, "rjct_qty": "0", "excg_id_dvsn_Cd": "KRX",
+    });
+    format!(r#""output1":[{row}]"#)
+}
+
 /// Serves the order history from these filled and remaining quantities, and
 /// repeats the last one.
 async fn lagging(states: &'static [(&'static str, &'static str)]) -> MockServer {
@@ -488,14 +499,7 @@ async fn lagging(states: &'static [(&'static str, &'static str)]) -> MockServer 
         }
         let index = asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (filled, rest) = states[index.min(states.len() - 1)];
-        let row = json!({
-            "ord_dt": request.param("INQR_STRT_DT").unwrap(), "ord_gno_brno": "91252",
-            "odno": "0000000005", "orgn_odno": "", "sll_buy_dvsn_cd": "02", "pdno": "005930",
-            "ord_qty": "4", "ord_unpr": "70000", "ord_tmd": "100000", "tot_ccld_qty": filled,
-            "avg_prvs": "70000", "cncl_yn": "N", "ord_dvsn_cd": "00", "cncl_cfrm_qty": "0",
-            "rmn_qty": rest, "rjct_qty": "0", "excg_id_dvsn_Cd": "KRX",
-        });
-        ok(&format!(r#""output1":[{row}]"#))
+        ok(&history_row(&request, filled, rest))
     })
     .await
 }
@@ -633,4 +637,73 @@ async fn ignores_keys_that_were_not_requested() {
     let (events, _socket) = tokio::join!(client.order_events(), serve);
     let event = next(&mut events.unwrap()).await;
     assert!(matches!(event, OrderEvent::Fill(_)), "{event:?}");
+}
+
+/// Without the key no notice can be read, so the topic is not active yet.
+#[tokio::test]
+async fn waits_for_the_key_of_the_notices() {
+    let server = server().await;
+    let client = client(&server);
+    let serve = async {
+        let mut socket = server.accept().await;
+        let (_, id, key) = request(&mut socket).await;
+        let answer = |output: serde_json::Value| {
+            json!({
+                "header": {"tr_id": id, "tr_key": key, "encrypt": "N"},
+                "body": {"rt_cd": "0", "msg_cd": "OPSP0000", "msg1": "message",
+                    "output": output},
+            })
+            .to_string()
+        };
+        socket.send(answer(serde_json::Value::Null)).await;
+        socket
+            .send(answer(json!({"iv": "short", "key": KEY})))
+            .await;
+        socket.send(answer(json!({"iv": IV, "key": KEY}))).await;
+        socket.send(notice(&[])).await;
+        socket
+    };
+    let (events, _socket) = tokio::join!(client.order_events(), serve);
+    let event = next(&mut events.unwrap()).await;
+    assert!(matches!(event, OrderEvent::Fill(_)), "{event:?}");
+}
+
+/// A failed query says nothing about the order, so what the notice said still
+/// counts.
+#[tokio::test]
+async fn remembers_notices_when_a_lookup_fails() {
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let server = venue(move |request| {
+        if request.path == "/oauth2/Approval" {
+            return Reply::new(200, r#"{"approval_key":"approval"}"#);
+        }
+        // Refused, then a state from before both fills, then the current one.
+        let (filled, rest) = match asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+            0 => return Reply::new(200, r#"{"rt_cd":"1","msg_cd":"APBK0001","msg1":"no"}"#),
+            1 => ("1", "3"),
+            _ => ("2", "2"),
+        };
+        ok(&history_row(&request, filled, rest))
+    })
+    .await;
+    let client = client(&server);
+    let serve = async {
+        let mut socket = server.accept().await;
+        confirm(&mut socket, 1).await;
+        socket.send(notice(&[(9, "1")])).await;
+        socket
+    };
+    let (events, mut socket) = tokio::join!(client.order_events(), serve);
+    let mut events = events.unwrap();
+    assert!(matches!(next(&mut events).await, OrderEvent::Fill(_)));
+    assert_eq!(
+        next(&mut events).await,
+        OrderEvent::Gap(GapReason::Unresolved)
+    );
+    socket.send(notice(&[(9, "1")])).await;
+    assert!(matches!(next(&mut events).await, OrderEvent::Fill(_)));
+    let OrderEvent::Update(order) = next(&mut events).await else {
+        panic!("expected an update");
+    };
+    assert_eq!(order.filled.to_string(), "2");
 }

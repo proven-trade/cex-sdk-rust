@@ -518,10 +518,15 @@ impl Session {
                     .find(|(topic, sent)| !sent.confirmed && topic.id == id && topic.key == key);
                 // Anything else is no answer to a request.
                 if let Some((_, sent)) = answered {
-                    sent.confirmed = true;
                     if [NOTICES, NOTICES_PAPER].contains(&id) {
-                        self.cipher = body.output;
+                        // A repeated registration can come without the key.
+                        let new = body.output.filter(Cipher::is_usable);
+                        self.cipher = new.or(self.cipher.take());
                     }
+                    // Without the key the notices cannot be read. `on_tick`
+                    // and the time limit of new streams end the wait.
+                    sent.confirmed =
+                        ![NOTICES, NOTICES_PAPER].contains(&id) || self.cipher.is_some();
                 }
             }
             code => {
@@ -685,7 +690,7 @@ async fn find(client: &Kis, notice: &Notice, number: &str, least: Least) -> Resu
             Ok(order) if least.is_met_by(&order) => return Ok(order),
             Ok(_) => {
                 let message = "the history has not caught up with a notice";
-                Error::new(ErrorKind::Unavailable, message)
+                Error::new(ErrorKind::NotFound, message)
             }
             Err(error) if error.kind == ErrorKind::NotFound => error,
             Err(error) => return Err(error),
@@ -744,7 +749,10 @@ impl WsHandler for Session {
                     Err(_) if again => {}
                     Err(error) => {
                         tracing::warn!(%error, "could not fetch an order after a notice");
-                        self.known.forget(&number);
+                        // Other errors do not contradict the notice.
+                        if error.kind == ErrorKind::NotFound {
+                            self.known.forget(&number);
+                        }
                         self.emit(&OrderEvent::Gap(GapReason::Unresolved));
                     }
                 }

@@ -30,6 +30,11 @@ impl fmt::Debug for Cipher {
 }
 
 impl Cipher {
+    /// Whether the key and the initial value have the right length.
+    pub(crate) fn is_usable(&self) -> bool {
+        self.key.len() == 32 && self.iv.len() == 16
+    }
+
     pub(crate) fn decrypt(&self, content: &str) -> Option<String> {
         let bytes = STANDARD.decode(content).ok()?;
         let (key, iv) = (self.key.as_bytes(), self.iv.as_bytes());
