@@ -15,13 +15,32 @@ base64 = "0.23"
 bytes = "1"
 cbc = { version = "0.2", features = ["alloc"] }
 cex-binance = { path = "crates/binance" }
+cex-binance-spot = { path = "crates/binance-spot" }
+cex-bitget = { path = "crates/bitget" }
+cex-bithumb = { path = "crates/bithumb" }
 cex-book = { path = "crates/book" }
+cex-bybit = { path = "crates/bybit" }
+cex-coinbase = { path = "crates/coinbase" }
+cex-coinone = { path = "crates/coinone" }
 cex-core = { path = "crates/core" }
+cex-cryptocom = { path = "crates/cryptocom" }
+cex-dbsec = { path = "crates/dbsec" }
+cex-gateio = { path = "crates/gateio" }
+cex-htx = { path = "crates/htx" }
 cex-kis = { path = "crates/kis" }
 cex-kiwoom = { path = "crates/kiwoom" }
+cex-korbit = { path = "crates/korbit" }
+cex-kraken = { path = "crates/kraken" }
 cex-krx = { path = "crates/krx" }
+cex-kucoin = { path = "crates/kucoin" }
+cex-ls = { path = "crates/ls" }
+cex-mexc = { path = "crates/mexc" }
+cex-okx = { path = "crates/okx" }
 cex-runtime = { path = "crates/runtime" }
+cex-spot = { path = "crates/spot" }
 cex-testkit = { path = "crates/testkit" }
+cex-upbit = { path = "crates/upbit" }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 encoding_rs = "0.8"
 fastrand = "2"
 futures-core = "0.3"
@@ -35,7 +54,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 rustls-platform-verifier = "0.7"
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { version = "1", features = ["raw_value", "arbitrary_precision"] }
 sha2 = "0.11"
 thiserror = "2"
 tokio = { version = "1.55", features = ["macros", "rt", "sync", "time"] }

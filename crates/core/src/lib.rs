@@ -13,6 +13,7 @@ mod market;
 mod num;
 mod order;
 mod outcome;
+mod spot;
 mod venue;
 
 pub use account::{Balance, Position};
@@ -32,6 +33,7 @@ pub use outcome::{
     CancelAccepted, Lookup, MatchBasis, OrderAck, OrderTicket, PreparedOrder, Rejection,
     SubmitOutcome, TicketAction,
 };
+pub use spot::SpotInstrument;
 pub use venue::{
     AccountRead, InstrumentCatalog, MarginMode, MarketChannel, MarketData, MarketStream,
     OrderAmend, OrderEntry, OrderEvents, OrderQuery, PerpSettings, PositionRead, SessionState,

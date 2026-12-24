@@ -8,17 +8,56 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["binance", "kis", "kiwoom"]
+default = [
+    "binance", "kis", "kiwoom",
+    "binance-spot", "bitget", "upbit", "bybit", "okx", "coinbase", "kraken",
+    "bithumb", "coinone", "korbit", "kucoin", "gateio", "mexc", "htx", "cryptocom",
+    "ls", "dbsec",
+]
 binance = ["dep:cex-binance"]
+binance-spot = ["dep:cex-binance-spot"]
+bitget = ["dep:cex-bitget"]
+bithumb = ["dep:cex-bithumb"]
+bybit = ["dep:cex-bybit"]
+coinbase = ["dep:cex-coinbase"]
+coinone = ["dep:cex-coinone"]
+cryptocom = ["dep:cex-cryptocom"]
+dbsec = ["dep:cex-dbsec"]
+gateio = ["dep:cex-gateio"]
+htx = ["dep:cex-htx"]
 kis = ["dep:cex-kis"]
 kiwoom = ["dep:cex-kiwoom"]
+korbit = ["dep:cex-korbit"]
+kraken = ["dep:cex-kraken"]
+kucoin = ["dep:cex-kucoin"]
+ls = ["dep:cex-ls"]
+mexc = ["dep:cex-mexc"]
+okx = ["dep:cex-okx"]
+upbit = ["dep:cex-upbit"]
 
 [dependencies]
 cex-binance = { workspace = true, optional = true }
+cex-binance-spot = { workspace = true, optional = true }
+cex-bitget = { workspace = true, optional = true }
+cex-bithumb = { workspace = true, optional = true }
+cex-bybit = { workspace = true, optional = true }
+cex-coinbase = { workspace = true, optional = true }
+cex-coinone = { workspace = true, optional = true }
 cex-core.workspace = true
+cex-cryptocom = { workspace = true, optional = true }
+cex-dbsec = { workspace = true, optional = true }
+cex-gateio = { workspace = true, optional = true }
+cex-htx = { workspace = true, optional = true }
 cex-kis = { workspace = true, optional = true }
 cex-kiwoom = { workspace = true, optional = true }
+cex-korbit = { workspace = true, optional = true }
+cex-kraken = { workspace = true, optional = true }
+cex-kucoin = { workspace = true, optional = true }
+cex-ls = { workspace = true, optional = true }
+cex-mexc = { workspace = true, optional = true }
+cex-okx = { workspace = true, optional = true }
 cex-runtime.workspace = true
+cex-upbit = { workspace = true, optional = true }
 
 [dev-dependencies]
 cex-krx.workspace = true
@@ -43,6 +82,25 @@ required-features = ["binance", "kis"]
 name = "latency"
 harness = false
 required-features = ["binance"]
+
+[[example]]
+name = "spot_quotes"
+required-features = [
+    "binance-spot", "bitget", "upbit", "bybit", "okx", "coinbase", "kraken",
+    "bithumb", "coinone", "korbit", "kucoin", "gateio", "mexc", "htx", "cryptocom",
+]
+
+[[test]]
+name = "brokers"
+required-features = ["ls", "dbsec"]
+
+[[test]]
+name = "spot"
+required-features = ["upbit", "bithumb", "bybit", "kucoin", "coinone"]
+
+[[example]]
+name = "broker_quotes"
+required-features = ["ls", "dbsec"]
 
 [lints]
 workspace = true

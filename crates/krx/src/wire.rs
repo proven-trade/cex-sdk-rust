@@ -57,3 +57,88 @@ pub fn positive(text: &str) -> Option<Decimal> {
     let value: Decimal = text.parse().ok()?;
     (value > Decimal::ZERO && value < Decimal::from(1_000_000_000_000_i64)).then_some(value)
 }
+
+/// An unrecognizable broker response. Never quote account fields in an error.
+pub fn invalid() -> Error {
+    Error::new(ErrorKind::Decode, "invalid broker response")
+}
+
+/// Exact representation for a number sent as a JSON string or number.
+pub fn scalar(v: &serde_json::Value) -> Result<String, Error> {
+    match v {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Ok(s.trim().to_string()),
+        serde_json::Value::Number(n) => Ok(n.to_string()),
+        _ => Err(invalid()),
+    }
+}
+
+/// Parses a price, quantity or duration without converting it to floating point.
+pub fn number<T: std::str::FromStr>(v: &serde_json::Value) -> Result<T, Error> {
+    scalar(v)?.parse().map_err(|_| invalid())
+}
+
+/// Decodes a record array.
+pub fn rows(v: &serde_json::Value) -> Result<&[serde_json::Value], Error> {
+    v.as_array().map(Vec::as_slice).ok_or_else(invalid)
+}
+
+/// Reads a numbered side of a KRX book. Zeroes are unused levels.
+pub fn levels(
+    v: &serde_json::Value,
+    price: &str,
+    qty: &str,
+    count: usize,
+) -> Result<Vec<cex_core::Level>, Error> {
+    use cex_core::{Level, Price, Qty};
+    let mut result = Vec::new();
+    for i in 1..=count {
+        let p = number(&v[format!("{price}{i}")])?;
+        let q = number(&v[format!("{qty}{i}")])?;
+        if p > Price::ZERO && q > Qty::ZERO {
+            result.push(Level { price: p, qty: q });
+        }
+    }
+    Ok(result)
+}
+
+/// Normalizes a broker's KST YYYYMMDD and HHMMSS[fff] fields.
+pub fn timestamp(
+    date: &serde_json::Value,
+    time: &serde_json::Value,
+) -> Result<cex_core::Timestamp, Error> {
+    let date = crate::Date::parse(&scalar(date)?).ok_or_else(invalid)?;
+    let time = scalar(time)?;
+    let (hms, frac) = time.split_at_checked(6).ok_or_else(invalid)?;
+    if !frac.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let mut ts = date.time(hms).ok_or_else(invalid)?;
+    let ms = format!("{frac}000");
+    ts.0 += ms[..3].parse::<i64>().map_err(|_| invalid())?;
+    Ok(ts)
+}
+
+/// Duration of a supported intraday chart interval.
+pub fn minutes(interval: cex_core::Interval) -> Result<u32, Error> {
+    use cex_core::Interval::*;
+    Ok(match interval {
+        M1 => 1,
+        M3 => 3,
+        M5 => 5,
+        M15 => 15,
+        M30 => 30,
+        H1 => 60,
+        _ => return Err(Error::unsupported("unsupported intraday interval")),
+    })
+}
+
+/// Filters exclusive cutoffs and keeps the latest bars in ascending order.
+pub fn latest(
+    mut bars: Vec<cex_core::Candle>,
+    request: cex_core::CandleRequest,
+) -> Vec<cex_core::Candle> {
+    bars.retain(|bar| request.before.is_none_or(|b| bar.start < b));
+    bars.sort_by_key(|bar| bar.start);
+    bars.drain(..bars.len().saturating_sub(request.limit));
+    bars
+}

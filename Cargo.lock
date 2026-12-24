@@ -189,12 +189,66 @@ dependencies = [
 ]
 
 [[package]]
+name = "cex-binance-spot"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "cex-spot",
+ "serde_json",
+]
+
+[[package]]
+name = "cex-bitget"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "cex-spot",
+ "serde_json",
+]
+
+[[package]]
+name = "cex-bithumb"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "cex-spot",
+ "serde_json",
+]
+
+[[package]]
 name = "cex-book"
 version = "0.0.0"
 dependencies = [
  "cex-core",
  "proptest",
  "rust_decimal",
+]
+
+[[package]]
+name = "cex-bybit"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "cex-spot",
+ "serde_json",
+]
+
+[[package]]
+name = "cex-coinbase"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "cex-spot",
+ "serde_json",
+]
+
+[[package]]
+name = "cex-coinone"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "cex-spot",
+ "serde_json",
 ]
 
 [[package]]
@@ -208,6 +262,43 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "cex-cryptocom"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "cex-spot",
+ "serde_json",
+]
+
+[[package]]
+name = "cex-dbsec"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "cex-krx",
+ "cex-runtime",
+ "serde_json",
+]
+
+[[package]]
+name = "cex-gateio"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "cex-spot",
+ "serde_json",
+]
+
+[[package]]
+name = "cex-htx"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "cex-spot",
+ "serde_json",
 ]
 
 [[package]]
@@ -249,6 +340,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "cex-korbit"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "cex-spot",
+ "serde_json",
+]
+
+[[package]]
+name = "cex-kraken"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "cex-spot",
+ "serde_json",
+]
+
+[[package]]
 name = "cex-krx"
 version = "0.0.0"
 dependencies = [
@@ -263,6 +372,43 @@ dependencies = [
  "sha2",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "cex-kucoin"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "cex-spot",
+ "serde_json",
+]
+
+[[package]]
+name = "cex-ls"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "cex-krx",
+ "cex-runtime",
+ "serde_json",
+]
+
+[[package]]
+name = "cex-mexc"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "cex-spot",
+ "serde_json",
+]
+
+[[package]]
+name = "cex-okx"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "cex-spot",
+ "serde_json",
 ]
 
 [[package]]
@@ -286,19 +432,47 @@ name = "cex-sdk"
 version = "0.0.0"
 dependencies = [
  "cex-binance",
+ "cex-binance-spot",
+ "cex-bitget",
+ "cex-bithumb",
  "cex-book",
+ "cex-bybit",
+ "cex-coinbase",
+ "cex-coinone",
  "cex-core",
+ "cex-cryptocom",
+ "cex-dbsec",
+ "cex-gateio",
+ "cex-htx",
  "cex-kis",
  "cex-kiwoom",
+ "cex-korbit",
+ "cex-kraken",
  "cex-krx",
+ "cex-kucoin",
+ "cex-ls",
+ "cex-mexc",
+ "cex-okx",
  "cex-runtime",
  "cex-testkit",
+ "cex-upbit",
  "encoding_rs",
  "futures-util",
  "serde_json",
  "tokio",
  "trybuild",
  "zip",
+]
+
+[[package]]
+name = "cex-spot"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "cex-runtime",
+ "chrono",
+ "rust_decimal",
+ "serde_json",
 ]
 
 [[package]]
@@ -311,6 +485,15 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "trybuild",
+]
+
+[[package]]
+name = "cex-upbit"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "cex-spot",
+ "serde_json",
 ]
 
 [[package]]
@@ -334,6 +517,15 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "chrono"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
+dependencies = [
+ "num-traits",
 ]
 
 [[package]]

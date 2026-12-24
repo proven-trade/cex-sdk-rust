@@ -175,3 +175,156 @@ async fn trades_stocks_at_kiwoom() {
     let (tif, _socket) = tokio::join!(run, serve);
     assert_eq!(tif, Some(TimeInForce::Day));
 }
+
+/// Reading a quote uses the same traits as futures and stocks, without
+/// requiring trading permissions.
+#[allow(dead_code, reason = "all spot features are optional")]
+async fn read_spot<V: cex_sdk::MarketData<Instrument = cex_sdk::SpotInstrument>>(
+    client: &V,
+    code: &str,
+) {
+    let id = cex_sdk::InstrumentId::new(client.id(), code);
+    let ticker = client.ticker(&id).await.unwrap();
+    assert_eq!(ticker.instrument, id);
+    assert_eq!(ticker.last, "101.25".parse().unwrap());
+    let foreign = cex_sdk::InstrumentId::new(cex_sdk::VenueId::new("binance-usdm"), code);
+    assert_eq!(
+        client.ticker(&foreign).await.unwrap_err().kind,
+        cex_sdk::ErrorKind::Validation
+    );
+}
+
+macro_rules! spot_quote {
+    ($feature:literal,$venue:ident,$code:literal,$path:literal,$response:expr) => {
+        #[cfg(feature=$feature)]
+        #[tokio::test]
+        async fn $venue() {
+            use cex_sdk::$venue::{Config, Spot};
+            use cex_testkit::mock::{MockServer, Reply};
+            let server = MockServer::start(|req| {
+                assert_eq!(req.method, "GET");
+                assert_eq!(req.path, $path);
+                assert!(
+                    req.query.contains($code)
+                        || req.path.contains($code)
+                        || req.path.contains("ticker_new/KRW/BTC")
+                );
+                Reply::new(200, $response.to_string())
+            })
+            .await;
+            let client = Spot::new(Config {
+                rest: Some(server.url()),
+                ..Config::default()
+            })
+            .unwrap();
+            read_spot(&client, $code).await;
+            assert_eq!(server.requests().len(), 1);
+        }
+    };
+}
+
+spot_quote!(
+    "binance-spot",
+    binance_spot,
+    "BTCUSDT",
+    "/api/v3/ticker/price",
+    json!({"symbol":"BTCUSDT","price":"101.25"})
+);
+spot_quote!(
+    "mexc",
+    mexc,
+    "BTCUSDT",
+    "/api/v3/ticker/price",
+    json!({"symbol":"BTCUSDT","price":"101.25"})
+);
+spot_quote!(
+    "upbit",
+    upbit,
+    "KRW-BTC",
+    "/v1/ticker",
+    json!([{"market":"KRW-BTC","trade_price":101.25,"trade_timestamp":1000}])
+);
+spot_quote!(
+    "bithumb",
+    bithumb,
+    "KRW-BTC",
+    "/v1/ticker",
+    json!([{"market":"KRW-BTC","trade_price":101.25,"trade_timestamp":1000}])
+);
+spot_quote!(
+    "coinone",
+    coinone,
+    "KRW-BTC",
+    "/public/v2/ticker_new/KRW/BTC",
+    json!({"result":"success","tickers":[{"last":"101.25","timestamp":1000,"quote_currency":"krw","target_currency":"btc"}]})
+);
+spot_quote!(
+    "korbit",
+    korbit,
+    "btc_krw",
+    "/v2/tickers",
+    json!({"success":true,"data":[{"symbol":"btc_krw","close":"101.25","lastTradedAt":1000}]})
+);
+spot_quote!(
+    "okx",
+    okx,
+    "BTC-USDT",
+    "/api/v5/market/ticker",
+    json!({"code":"0","data":[{"instId":"BTC-USDT","last":"101.25","ts":"1000"}]})
+);
+spot_quote!(
+    "bybit",
+    bybit,
+    "BTCUSDT",
+    "/v5/market/tickers",
+    json!({"retCode":0,"result":{"list":[{"symbol":"BTCUSDT","lastPrice":"101.25"}]}})
+);
+spot_quote!(
+    "bitget",
+    bitget,
+    "BTCUSDT",
+    "/api/v3/market/tickers",
+    json!({"code":"00000","data":[{"symbol":"BTCUSDT","lastPrice":"101.25","ts":"1000"}]})
+);
+spot_quote!(
+    "coinbase",
+    coinbase,
+    "BTC-USD",
+    "/products/BTC-USD",
+    json!({"product_id":"BTC-USD","product_type":"SPOT","price":"101.25"})
+);
+spot_quote!(
+    "gateio",
+    gateio,
+    "BTC_USDT",
+    "/tickers",
+    json!([{"currency_pair":"BTC_USDT","last":"101.25"}])
+);
+spot_quote!(
+    "htx",
+    htx,
+    "btcusdt",
+    "/market/detail/merged",
+    json!({"status":"ok","tick":{"close":101.25},"ts":1000})
+);
+spot_quote!(
+    "kraken",
+    kraken,
+    "XBTUSD",
+    "/Ticker",
+    json!({"error":[],"result":{"XXBTZUSD":{"c":["101.25","1"]}}})
+);
+spot_quote!(
+    "kucoin",
+    kucoin,
+    "BTC-USDT",
+    "/api/v1/market/orderbook/level1",
+    json!({"code":"200000","data":{"price":"101.25","time":1000}})
+);
+spot_quote!(
+    "cryptocom",
+    cryptocom,
+    "BTC_USDT",
+    "/get-tickers",
+    json!({"code":0,"result":{"data":[{"i":"BTC_USDT","a":"101.25","t":1000}]}})
+);

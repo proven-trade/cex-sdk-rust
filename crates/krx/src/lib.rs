@@ -5,9 +5,11 @@
 //! Nothing here knows the messages of a certain broker.
 
 mod candles;
+pub mod cash;
 mod credentials;
 pub mod history;
 pub mod hub;
+pub mod rest;
 mod rules;
 mod time;
 pub mod token;

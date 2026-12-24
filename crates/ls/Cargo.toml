@@ -1,0 +1,17 @@
+[package]
+name = "cex-ls"
+description = "LS Securities Korean equities"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cex-core.workspace = true
+cex-runtime.workspace = true
+cex-krx.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
