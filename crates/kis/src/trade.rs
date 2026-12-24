@@ -4,20 +4,23 @@ use std::fmt;
 
 use cex_core::{
     Amendment, CancelAccepted, EquityInstrument, Error, ErrorKind, Fill, Instrument, InstrumentId,
-    Lookup, MatchBasis, Order, OrderAck, OrderAmend, OrderEntry, OrderId, OrderKind, OrderQuery,
-    OrderRef, OrderRequest, OrderTicket, PositionEffect, PreparedOrder, Price, Qty, Side,
-    SubmitOutcome, TicketAction, TimeInForce, Timestamp, ValidationError,
+    Lookup, Order, OrderAck, OrderAmend, OrderEntry, OrderId, OrderKind, OrderQuery, OrderRef,
+    OrderRequest, OrderTicket, PreparedOrder, Price, Qty, Side, SubmitOutcome, TicketAction,
+    TimeInForce, Timestamp, ValidationError,
 };
+use cex_krx::history::earliest_day;
+use cex_krx::token::Issuer;
+use cex_krx::wire::{decode, plain};
+use cex_krx::{Date, Exchange, check_amendment, check_effect};
 use cex_runtime::{Failure, Priority, outcome};
-use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::client::{Call, Environment, Kis};
-use crate::error::decode;
-use crate::history::{Filter, Row};
-use crate::time::Date;
+use crate::history::Filter;
 
+/// Digits of an order number.
+const DIGITS: usize = 10;
 const ORDER_PATH: &str = "/uapi/domestic-stock/v1/trading/order-cash";
 const BUY: Call = Call {
     path: ORDER_PATH,
@@ -34,41 +37,8 @@ const CHANGE: Call = Call {
     live: "TTTC0013U",
     paper: Some("VTTC0013U"),
 };
-/// How far the local clock may be ahead of the venue's before a ticket no
-/// longer finds its order. Being generous only makes a result ambiguous more
-/// often; overlooking an order would invite sending it twice.
-const CLOCK_TOLERANCE: i64 = 60_000;
 /// The history reaches back three months, which can be as short as this.
 const HISTORY_DAYS: i64 = 89;
-
-/// Where an order is executed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Exchange {
-    /// Korea Exchange.
-    #[default]
-    Krx,
-    /// Nextrade, the alternative exchange.
-    Nxt,
-    /// The broker chooses between both.
-    Sor,
-}
-
-impl Exchange {
-    fn code(self) -> &'static str {
-        match self {
-            Self::Krx => "KRX",
-            Self::Nxt => "NXT",
-            Self::Sor => "SOR",
-        }
-    }
-
-    pub(crate) fn parse(code: &str) -> Option<Self> {
-        [Self::Krx, Self::Nxt, Self::Sor]
-            .into_iter()
-            .find(|exchange| exchange.code() == code)
-    }
-}
 
 /// Order options only KIS understands.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -138,11 +108,8 @@ fn invalid(message: &str) -> Error {
     ValidationError::Other(message.into()).into()
 }
 
-/// Pads an order number, because the venue does not promise leading zeros
-/// everywhere. Returns `None` for the blank or zero it uses for "none".
 pub(crate) fn order_number(text: &str) -> Option<String> {
-    let digits = text.trim().trim_start_matches('0');
-    (!digits.is_empty()).then(|| format!("{digits:0>10}"))
+    cex_krx::wire::order_number(text, DIGITS)
 }
 
 /// Chooses the venue's code for the kind and duration of an order.
@@ -177,46 +144,6 @@ pub(crate) fn time_in_force(code: &str) -> Option<TimeInForce> {
         "12" | "14" => Some(TimeInForce::Fok),
         _ => None,
     }
-}
-
-/// Stocks can be bought and holdings sold. Selling borrowed stock is another
-/// function of the venue.
-fn check_effect(side: Side, effect: PositionEffect) -> Result<(), Error> {
-    match (side, effect) {
-        (Side::Buy, PositionEffect::Open) | (Side::Sell, PositionEffect::Reduce) => Ok(()),
-        (Side::Sell, _) => Err(Error::unsupported(
-            "KIS sells only holdings; use PositionEffect::Reduce",
-        )),
-        (Side::Buy, _) => Err(Error::unsupported(
-            "buying cannot reduce a stock position; use PositionEffect::Open",
-        )),
-    }
-}
-
-/// Whether a row of the history looks like the order of a ticket.
-fn matches(row: &Row, ticket: &OrderTicket) -> bool {
-    let TicketAction::Place {
-        side,
-        kind,
-        qty,
-        venue_kind,
-    } = &ticket.action
-    else {
-        return false;
-    };
-    // Codes this adapter does not use may be another name for the same thing.
-    let same_kind = match (row.kind(), venue_kind) {
-        (Some(_), Some(code)) => row.division == *code,
-        _ => true,
-    };
-    row.original.is_none()
-        && row.side == *side
-        && row.qty == *qty
-        && same_kind
-        && kind.price().is_none_or(|price| row.price == price)
-        && row
-            .time
-            .is_none_or(|time| time.0 >= ticket.created_at.0 - CLOCK_TOLERANCE)
 }
 
 impl Kis {
@@ -347,25 +274,7 @@ impl Kis {
         order: &Order,
         change: Amendment,
     ) -> Result<(Place, Value), Error> {
-        if instrument.id != order.reference.instrument {
-            return Err(invalid("the order belongs to another instrument"));
-        }
-        let resting = order.tif == Some(TimeInForce::Day);
-        if !matches!(order.kind, Some(OrderKind::Limit(_))) || !resting {
-            return Err(Error::unsupported(
-                "only limit orders for the day can be amended",
-            ));
-        }
-        if change.qty != order.qty {
-            return Err(Error::unsupported(
-                "KIS changes only the price; cancel the order to change its quantity",
-            ));
-        }
-        if order.filled >= order.qty {
-            return Err(invalid("the order is already filled"));
-        }
-        let rest = Qty::new(order.qty.get() - order.filled.get());
-        instrument.check(&OrderKind::Limit(change.price), rest, self.now())?;
+        let rest = check_amendment(instrument, order, change, self.now())?;
         let (place, mut body) = self.change_body(&order.reference, "01")?;
         body["ORD_QTY"] = plain(rest.get()).into();
         body["ORD_UNPR"] = plain(change.price.get()).into();
@@ -390,22 +299,10 @@ impl Kis {
 
     /// Finds the order that a new-order ticket describes.
     async fn lookup_placed(&self, ticket: &OrderTicket) -> Result<Lookup, Error> {
-        let earliest = Timestamp(ticket.created_at.0 - CLOCK_TOLERANCE);
         let filter = Filter::product(self.code(&ticket.instrument)?);
-        let days = (Date::of(earliest), self.today());
+        let days = (earliest_day(ticket), self.today());
         let rows = self.history(days, filter, Priority::Order).await?;
-        let candidates = rows.iter().filter(|row| matches(row, ticket));
-        let mut orders: Vec<_> = candidates
-            .map(|row| self.order_from(rows.latest(row), &rows))
-            .collect();
-        Ok(match orders.len() {
-            0 => Lookup::NotFound,
-            1 => Lookup::Found {
-                order: orders.remove(0),
-                matched: MatchBasis::Attributes,
-            },
-            _ => Lookup::Ambiguous(orders),
-        })
+        Ok(rows.lookup(ticket))
     }
 
     /// Finds what became of a known order.
@@ -414,19 +311,8 @@ impl Kis {
         let filter = Filter::product(self.code(&order.instrument)?);
         let rows = self.history((date, date), filter, Priority::Order).await?;
         let number = order_number(order.order_id.as_str());
-        Ok(match rows.find(number.as_deref()) {
-            Some(row) => Lookup::Found {
-                order: self.order_from(rows.latest(row), &rows),
-                matched: MatchBasis::ExactId,
-            },
-            None => Lookup::NotFound,
-        })
+        Ok(rows.lookup_number(number.as_deref()))
     }
-}
-
-/// Formats without trailing zeros, which the venue might not accept.
-fn plain(value: Decimal) -> String {
-    value.normalize().to_string()
 }
 
 impl OrderEntry for Kis {
@@ -517,7 +403,7 @@ impl OrderQuery for Kis {
             rows = self.history(days, filter, Priority::Order).await?;
         }
         let row = rows.find(Some(&number)).ok_or_else(missing)?;
-        Ok(self.order_from(row, &rows))
+        Ok(rows.order(row))
     }
 
     async fn open_orders(&self, id: Option<&InstrumentId>) -> Result<Vec<Order>, Error> {
@@ -531,7 +417,7 @@ impl OrderQuery for Kis {
             .history((today, today), filter, Priority::Query)
             .await?;
         let open = rows.iter().filter(|row| row.rests(today));
-        Ok(open.map(|row| self.order_from(row, &rows)).collect())
+        Ok(open.map(|row| rows.order(row)).collect())
     }
 
     /// Fetches what was filled, as one entry per order with the average price,
@@ -556,7 +442,7 @@ impl OrderQuery for Kis {
             .map(|row| {
                 let missing = |what| Error::new(ErrorKind::Decode, format!("a fill has no {what}"));
                 Ok(Fill {
-                    order: self.reference(&row.code, &row.number, &row.routing),
+                    order: row.reference.clone(),
                     id: None,
                     side: row.side,
                     price: row.average.ok_or_else(|| missing("price"))?,

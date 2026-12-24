@@ -1,33 +1,31 @@
 //! Connection to the venue.
 
 use std::fmt;
-use std::sync::{Arc, Mutex as SyncMutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use cex_core::{EquityInstrument, Error, ErrorKind, InstrumentId, Timestamp, Venue, VenueId};
+use cex_krx::token::{self, Issuer, Tokens};
+use cex_krx::wire::decode;
+use cex_krx::{Credentials, Date, MemoryStore, Token, TokenStore, correct_clock, hub};
 use cex_runtime::{
     Bytes, Charge, Clock, Executor, Failure, Http, HttpConfig, Limiter, Priority, Query, Request,
-    Response, Rule,
+    Rule,
 };
-use secrecy::{ExposeSecret, SecretString};
+use serde::Deserialize;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use crate::catalog::Listings;
 use crate::error;
-use crate::hub::Hub;
 use crate::session::Calendar;
-use crate::time::http_date;
-use crate::token::{MemoryStore, Token, TokenStore, Tokens};
 use crate::trade::KisOptions;
 
-/// Difference to the clock of the venue that is worth correcting. Its responses
-/// show whole seconds and take a moment to arrive.
-const CLOCK_ERROR: i64 = 2_000;
+/// The venue issues one token per minute.
+const ISSUE_INTERVAL: Duration = Duration::from_secs(60);
 /// Longest accepted time limit.
-const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Which KIS to talk to. There is deliberately no default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -77,35 +75,6 @@ pub struct Endpoints {
     pub stream: String,
     /// Product lists, which are the same for all environments.
     pub master: String,
-}
-
-/// App key pair. `Debug` shows neither part.
-#[derive(Clone)]
-pub struct Credentials {
-    pub(crate) key: SecretString,
-    pub(crate) secret: SecretString,
-}
-
-impl Credentials {
-    /// Creates credentials from an app key and its secret.
-    pub fn new(app_key: impl Into<String>, app_secret: impl Into<String>) -> Self {
-        Self {
-            key: SecretString::from(app_key.into()),
-            secret: SecretString::from(app_secret.into()),
-        }
-    }
-
-    /// Returns a name for the app key that does not reveal it.
-    fn fingerprint(&self) -> String {
-        let digest = Sha256::digest(self.key.expose_secret());
-        digest[..8].iter().map(|b| format!("{b:02x}")).collect()
-    }
-}
-
-impl fmt::Debug for Credentials {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Credentials").finish_non_exhaustive()
-    }
 }
 
 /// Securities account. `Debug` does not show it.
@@ -221,13 +190,15 @@ pub(crate) struct Inner {
     pub(crate) tokens: Tokens,
     pub(crate) listings: Mutex<Option<Arc<Listings>>>,
     pub(crate) calendar: Mutex<Option<Calendar>>,
-    /// The real-time session, if there is one.
-    pub(crate) hub: SyncMutex<Option<Hub>>,
+    /// The real-time session.
+    pub(crate) hub: hub::Connection,
     /// Rate limit of keys for real-time sessions.
     pub(crate) approvals: Arc<str>,
     clock: Clock,
     /// Rate limit of the app key.
     requests: Arc<str>,
+    /// Rate limit of access tokens.
+    issues: Arc<str>,
 }
 
 /// Korea Investment & Securities client. Clones share one connection pool.
@@ -282,11 +253,17 @@ impl Kis {
         let executor = Executor::new(Http::new(config.http.clone())?, limiter);
         Ok(Self {
             inner: Arc::new(Inner {
-                tokens: Tokens::new(name, issues),
+                tokens: Tokens::new(
+                    name,
+                    config.tokens.clone(),
+                    config.timeout.min(MAX_TIMEOUT),
+                    ISSUE_INTERVAL,
+                ),
+                issues,
                 venue,
                 listings: Mutex::default(),
                 calendar: Mutex::default(),
-                hub: SyncMutex::default(),
+                hub: hub::Connection::default(),
                 approvals,
                 config,
                 executor,
@@ -294,20 +271,6 @@ impl Kis {
                 requests,
             }),
         })
-    }
-
-    pub(crate) fn now(&self) -> Timestamp {
-        self.inner.clock.now()
-    }
-
-    /// Corrects the clock when it differs from the venue's. Finding an order
-    /// again depends on its time.
-    pub(crate) fn observe_time(&self, response: &Response) {
-        let time = response.header("date").and_then(http_date);
-        if let Some(time) = time.filter(|time| (time.0 - self.now().0).abs() > CLOCK_ERROR) {
-            tracing::warn!("the local clock differs from the venue's, following the latter");
-            self.inner.clock.sync(time, Instant::now());
-        }
     }
 
     pub(crate) fn deadline(&self) -> Instant {
@@ -341,7 +304,7 @@ impl Kis {
         let charges = [Charge::new(self.inner.requests.clone(), 1)];
         let mut retried = false;
         loop {
-            let token = self.token(deadline).await?;
+            let token = token::current(self, deadline).await?;
             let build = || {
                 let request = self.authorized(Request::get(url.clone()), transaction, &token);
                 Ok(match next {
@@ -353,7 +316,7 @@ impl Kis {
             let response = executor
                 .query(&charges, priority, remaining(deadline), build)
                 .await?;
-            self.observe_time(&response);
+            correct_clock(&self.inner.clock, &response);
             match error::check(&response) {
                 Ok(()) => {
                     let more = matches!(response.header("tr_cont"), Some("F" | "M"));
@@ -361,7 +324,7 @@ impl Kis {
                     return Ok(Page { body, more });
                 }
                 Err(error) if error::concerns_token(&error) => {
-                    self.reject_token(&token);
+                    self.inner.tokens.reject(&token);
                     if retried {
                         return Err(error);
                     }
@@ -381,7 +344,9 @@ impl Kis {
     ) -> Result<Bytes, Failure> {
         let deadline = self.deadline();
         let transaction = self.transaction(call).map_err(Failure::NotSent)?;
-        let token = self.token(deadline).await.map_err(Failure::NotSent)?;
+        let token = token::current(self, deadline)
+            .await
+            .map_err(Failure::NotSent)?;
         let url = Query::new().url(&self.inner.config.endpoints.rest, call.path);
         let charges = [Charge::new(self.inner.requests.clone(), 1)];
         let build = || {
@@ -392,14 +357,14 @@ impl Kis {
         let response = executor
             .mutate(&charges, priority, remaining(deadline), build)
             .await?;
-        self.observe_time(&response);
+        correct_clock(&self.inner.clock, &response);
         match error::check_change(&response) {
             Ok(()) => Ok(response.body),
             Err(failure) => {
                 if let Failure::Rejected(error) = &failure
                     && error::concerns_token(error)
                 {
-                    self.reject_token(&token);
+                    self.inner.tokens.reject(&token);
                 }
                 Err(failure)
             }
@@ -428,11 +393,75 @@ impl Kis {
         request
             .header("content-type", "application/json; charset=utf-8")
             .header("authorization", format!("Bearer {}", token.expose()))
-            .header("appkey", credentials.key.expose_secret())
-            .header("appsecret", credentials.secret.expose_secret())
+            .header("appkey", credentials.expose_key())
+            .header("appsecret", credentials.expose_secret())
             .header("tr_id", transaction)
             .header("custtype", "P")
     }
+}
+
+impl Issuer for Kis {
+    fn tokens(&self) -> &Tokens {
+        &self.inner.tokens
+    }
+
+    fn now(&self) -> Timestamp {
+        self.inner.clock.now()
+    }
+
+    async fn issue(&self, limit: Duration) -> Result<Token, Error> {
+        let inner = &self.inner;
+        let credentials = &inner.config.credentials;
+        let body = serde_json::json!({
+            "grant_type": "client_credentials",
+            "appkey": credentials.expose_key(),
+            "appsecret": credentials.expose_secret(),
+        })
+        .to_string();
+        let url = format!("{}/oauth2/tokenP", inner.config.endpoints.rest);
+        let build = || {
+            let request = Request::post(url.clone()).body(body.clone());
+            Ok(request.header("content-type", "application/json"))
+        };
+        let charges = [Charge::new(inner.issues.clone(), 1)];
+        // The venue returns the same token when asked twice, so this may be
+        // repeated like a query.
+        let response = inner
+            .executor
+            .query(&charges, Priority::Cancel, limit, build)
+            .await?;
+        correct_clock(&inner.clock, &response);
+        if !(200..300).contains(&response.status) {
+            let error = error::from_response(&response);
+            if error.kind == ErrorKind::RateLimited {
+                let limiter = inner.executor.limiter();
+                limiter.block(&inner.issues, ISSUE_INTERVAL);
+            }
+            return Err(error);
+        }
+        #[derive(Deserialize)]
+        struct Issued {
+            access_token: String,
+            expires_in: i64,
+            access_token_token_expired: Option<String>,
+        }
+        let issued: Issued = decode(&response.body)?;
+        let now = self.now().0;
+        let expires = now.saturating_add(issued.expires_in.saturating_mul(1000));
+        // The venue may have returned an older token. A time in the past can
+        // only mean that the clock of this computer is wrong.
+        let stated = issued.access_token_token_expired;
+        let stated = stated.and_then(|text| korean_time(&text));
+        let stated = stated.filter(|stated| stated.0 > now);
+        let expires = stated.map_or(expires, |stated| stated.0.min(expires));
+        Ok(Token::new(issued.access_token, Timestamp(expires)))
+    }
+}
+
+/// Reads `YYYY-MM-DD HH:MM:SS`.
+fn korean_time(text: &str) -> Option<Timestamp> {
+    let (date, time) = text.trim().split_once(' ')?;
+    Date::parse(&date.replace('-', ""))?.time(&time.replace(':', ""))
 }
 
 impl Venue for Kis {

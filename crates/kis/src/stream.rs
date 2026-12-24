@@ -4,15 +4,23 @@ use cex_core::{
     Error, ErrorKind, EventStream, InstrumentId, Level, MarketChannel, MarketEvent, MarketStream,
     OrderBook, OrderEvent, OrderEvents, Price, Qty, Side, Trade,
 };
+use cex_krx::Date;
+use cex_krx::hub::{Settings, Topic};
 
-use crate::client::{Environment, Kis};
-use crate::hub::Topic;
+use crate::client::{Environment, Kis, MAX_TIMEOUT};
 use crate::notice::{NOTICES, NOTICES_PAPER};
-use crate::time::Date;
+use crate::protocol::Messages;
 
 pub(crate) const TRADES: &str = "H0STCNT0";
 pub(crate) const BOOK: &str = "H0STASP0";
 const LEVELS: usize = 10;
+
+impl Kis {
+    fn stream_settings(&self) -> Settings {
+        let config = &self.inner.config;
+        Settings::new(&config.http, config.timeout.min(MAX_TIMEOUT))
+    }
+}
 
 impl MarketStream for Kis {
     /// Events come from the KRX. All streams of a client share one connection,
@@ -50,7 +58,9 @@ impl MarketStream for Kis {
             let message = "at least one instrument and one channel must be requested";
             return Err(Error::new(ErrorKind::Validation, message));
         }
-        self.market_feed(&topics).await
+        let (hub, settings) = (&self.inner.hub, self.stream_settings());
+        hub.market(|| Messages::new(self.clone()), settings, &topics)
+            .await
     }
 }
 
@@ -77,7 +87,10 @@ impl OrderEvents for Kis {
             Environment::Paper => NOTICES_PAPER,
         };
         let key = user.clone();
-        self.order_feed(&[Topic { id, key }]).await
+        let topics = [Topic { id, key }];
+        let (hub, settings) = (&self.inner.hub, self.stream_settings());
+        hub.orders(|| Messages::new(self.clone()), settings, &topics)
+            .await
     }
 }
 

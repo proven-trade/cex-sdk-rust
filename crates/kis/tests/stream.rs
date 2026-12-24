@@ -499,7 +499,7 @@ async fn lagging(states: &'static [(&'static str, &'static str)]) -> MockServer 
         }
         let index = asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (filled, rest) = states[index.min(states.len() - 1)];
-        ok(&history_row(&request, filled, rest))
+        ok(&history_row(request, filled, rest))
     })
     .await
 }
@@ -683,7 +683,7 @@ async fn remembers_notices_when_a_lookup_fails() {
             1 => ("1", "3"),
             _ => ("2", "2"),
         };
-        ok(&history_row(&request, filled, rest))
+        ok(&history_row(request, filled, rest))
     })
     .await;
     let client = client(&server);

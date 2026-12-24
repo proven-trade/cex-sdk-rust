@@ -5,11 +5,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cex_core::{Error, ErrorKind, Timestamp};
+use cex_krx::token::Issuer;
+use cex_krx::{Date, time_of_day};
 use cex_runtime::{Clock, Priority, Query};
 use cex_testkit::mock::{MockRequest, MockServer, Reply};
 
 use crate::client::{Call, Page};
-use crate::time::{Date, time_of_day};
 use crate::{
     Account, Config, Credentials, Environment, FileStore, Kis, MemoryStore, Token, TokenStore,
 };
@@ -114,8 +115,11 @@ async fn reuses_a_stored_token() {
 #[tokio::test]
 async fn replaces_an_expired_token() {
     let server = venue(|token| token == "token1").await;
-    let client = client(&server, Arc::new(MemoryStore::default()));
-    client.adopt_token(Token::new("old", hours(-1)));
+    let store = Arc::new(MemoryStore::default());
+    let client = client(&server, store.clone());
+    store
+        .save(client.tokens().name(), &Token::new("old", hours(-1)))
+        .unwrap();
     ask(&client).await.unwrap();
     assert_eq!(server.requests_to("GET", DATA).len(), 1);
 }
@@ -124,8 +128,14 @@ async fn replaces_an_expired_token() {
 #[tokio::test]
 async fn renews_in_the_background_before_expiry() {
     let server = venue(|_| true).await;
-    let client = client(&server, Arc::new(MemoryStore::default()));
-    client.adopt_token(Token::new("old", Timestamp(hours(1).0 - 60_000)));
+    let store = Arc::new(MemoryStore::default());
+    let client = client(&server, store.clone());
+    store
+        .save(
+            client.tokens().name(),
+            &Token::new("old", Timestamp(hours(1).0 - 60_000)),
+        )
+        .unwrap();
     let last = || server.requests_to("GET", DATA).pop().unwrap();
     ask(&client).await.unwrap();
     assert_eq!(bearer(&last()), "Bearer old");
@@ -146,7 +156,7 @@ async fn replaces_a_refused_token_once() {
     let store = Arc::new(MemoryStore::default());
     let client = client(&server, store.clone());
     store
-        .save(client.token_name(), &Token::new("revoked", hours(20)))
+        .save(client.tokens().name(), &Token::new("revoked", hours(20)))
         .unwrap();
     let calls = (0..10).map(|_| {
         let client = client.clone();
@@ -156,7 +166,7 @@ async fn replaces_a_refused_token_once() {
         call.await.unwrap().unwrap();
     }
     assert_eq!(tokens_issued(&server), 1);
-    let stored = store.load(client.token_name()).unwrap().unwrap();
+    let stored = store.load(client.tokens().name()).unwrap().unwrap();
     assert_eq!(stored.expose(), "token1");
 }
 
@@ -203,7 +213,7 @@ async fn adopts_the_token_of_another_process() {
     })
     .await;
     let client = client(&server, store);
-    name.set(client.token_name().into()).unwrap();
+    name.set(client.tokens().name().into()).unwrap();
     ask(&client).await.unwrap();
     assert_eq!(bearer(&server.requests()[1]), "Bearer theirs");
 }
@@ -301,7 +311,7 @@ async fn believes_the_expiry_time_of_the_venue() {
         // With a wrong clock, the second request must not fail either.
         ask(&client).await.unwrap();
         ask(&client).await.unwrap();
-        let token = store.load(client.token_name()).unwrap().unwrap();
+        let token = store.load(client.tokens().name()).unwrap().unwrap();
         match expected {
             Some(expires) => assert_eq!(token.expires().0, expires),
             None => assert!(token.expires() > hours(23)),

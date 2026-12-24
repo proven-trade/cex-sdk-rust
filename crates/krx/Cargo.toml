@@ -1,0 +1,24 @@
+[package]
+name = "cex-krx"
+description = "What the adapters of Korean securities brokers share"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cex-core.workspace = true
+cex-runtime.workspace = true
+fastrand.workspace = true
+futures-util.workspace = true
+rust_decimal.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

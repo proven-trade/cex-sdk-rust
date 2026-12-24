@@ -5,15 +5,15 @@ use std::io::{Cursor, Read};
 use std::sync::Arc;
 
 use cex_core::{
-    EquityInstrument, EquityKind, Error, ErrorKind, InstrumentCatalog, InstrumentId, Price,
-    PriceLimits, Qty, TickTable, Timestamp,
+    EquityInstrument, EquityKind, Error, ErrorKind, InstrumentCatalog, InstrumentId, PriceLimits,
+    Qty, Timestamp,
 };
+use cex_krx::token::Issuer;
+use cex_krx::{Date, next_rule_change, ticks};
 use cex_runtime::{Priority, Request};
-use rust_decimal::Decimal;
 
 use crate::client::Kis;
 use crate::market::Quote;
-use crate::time::Date;
 
 /// Largest accepted size of an unpacked file. The real ones have about 1 MB.
 const MAX_FILE: u64 = 64 << 20;
@@ -147,41 +147,9 @@ impl InstrumentCatalog for Kis {
     }
 }
 
-/// Price limits change with the trading day. When the venue switches to the
-/// new ones is not documented, but trading starts at 08:00 at the earliest.
-fn next_rule_change(now: Timestamp) -> Timestamp {
-    let today = Date::of(now);
-    let opening = today.at(8 * 60);
-    if now < opening {
-        opening
-    } else {
-        today.plus(1).at(0)
-    }
-}
-
 fn not_listed(code: &str) -> Error {
     let message = format!("{code} is not a listed stock or ETF");
     Error::new(ErrorKind::NotFound, message)
-}
-
-fn ticks(kind: EquityKind) -> TickTable {
-    let bands: &[(i64, i64)] = match kind {
-        EquityKind::Etf => &[(0, 1), (2_000, 5)],
-        _ => &[
-            (0, 1),
-            (2_000, 5),
-            (5_000, 10),
-            (20_000, 50),
-            (50_000, 100),
-            (200_000, 500),
-            (500_000, 1_000),
-        ],
-    };
-    let price = |won| Price::new(Decimal::from(won));
-    let bands = bands
-        .iter()
-        .map(|(from, tick)| (price(*from), price(*tick)));
-    TickTable::new(bands.collect()).expect("the tables above are well formed")
 }
 
 fn malformed(what: &str) -> Error {
@@ -240,22 +208,4 @@ fn read_listings(
         listings.insert(code.trim().into(), listing);
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn limits_end_before_the_next_trading_day() {
-        let day = Date::parse("20231114").unwrap();
-        for (minutes, until) in [
-            (0, day.at(480)),
-            (479, day.at(480)),
-            (480, day.plus(1).at(0)),
-            (1439, day.plus(1).at(0)),
-        ] {
-            assert_eq!(next_rule_change(day.at(minutes)), until, "{minutes}");
-        }
-    }
 }

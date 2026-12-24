@@ -4,6 +4,9 @@ use cex_core::{
     Candle, CandleRequest, Error, ErrorKind, InstrumentId, Interval, Level, MarketData, OrderBook,
     Price, Qty, Ticker, Timestamp, Trade,
 };
+use cex_krx::token::Issuer;
+use cex_krx::wire::{decode, require_positive};
+use cex_krx::{Date, Pages, time_of_day};
 use cex_runtime::{Priority, Query};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -11,8 +14,6 @@ use serde_json::{Map, Value};
 use tokio::time::Instant;
 
 use crate::client::{Call, Environment, Kis};
-use crate::error::decode;
-use crate::time::{Date, time_of_day};
 
 const PRICE: Call = quotation(
     "/uapi/domestic-stock/v1/quotations/inquire-price",
@@ -163,45 +164,6 @@ fn rows<T: DeserializeOwned>(values: Vec<Value>) -> Result<Vec<T>, Error> {
     values.into_iter().filter(filled).map(read).collect()
 }
 
-fn require_positive(limit: usize) -> Result<(), Error> {
-    if limit > 0 {
-        return Ok(());
-    }
-    Err(Error::new(
-        ErrorKind::Validation,
-        "the limit must be positive",
-    ))
-}
-
-/// Collects candles page by page, from new to old.
-struct Pages {
-    /// Only candles before this are new.
-    before: Timestamp,
-    limit: usize,
-    newest_first: Vec<Candle>,
-}
-
-impl Pages {
-    /// Returns whether older candles are wanted and may exist.
-    fn add(&mut self, mut page: Vec<Candle>) -> bool {
-        page.sort_by_key(|candle| std::cmp::Reverse(candle.start));
-        let mut progress = false;
-        for candle in page {
-            if candle.start < self.before && self.newest_first.len() < self.limit {
-                self.before = candle.start;
-                self.newest_first.push(candle);
-                progress = true;
-            }
-        }
-        progress && self.newest_first.len() < self.limit
-    }
-
-    fn finish(mut self) -> Vec<Candle> {
-        self.newest_first.reverse();
-        self.newest_first
-    }
-}
-
 impl Kis {
     fn stock_query(&self, code: &str) -> Query {
         Query::new()
@@ -244,12 +206,12 @@ impl Kis {
     async fn minute_candles(&self, code: &str, mut pages: Pages) -> Result<Vec<Candle>, Error> {
         let deadline = self.deadline();
         let paper = self.inner.config.environment == Environment::Paper;
-        if paper && Date::of(Timestamp(pages.before.0 - 1)) < Date::of(self.now()) {
+        if paper && Date::of(Timestamp(pages.before().0 - 1)) < Date::of(self.now()) {
             let message = "paper trading has minute candles of today only";
             return Err(Error::unsupported(message));
         }
         loop {
-            let until = Timestamp(pages.before.0 - 1);
+            let until = Timestamp(pages.before().0 - 1);
             let rows = if paper {
                 self.minutes_today(code, until, deadline).await?
             } else {
@@ -262,7 +224,7 @@ impl Kis {
                 self.chart(MINUTES, &query, deadline).await?
             };
             let page: Result<_, _> = rows.into_iter().map(MinuteRow::candle).collect();
-            if !pages.add(page?) {
+            if !pages.add(page?) || pages.is_full() {
                 return Ok(pages.finish());
             }
         }
@@ -277,7 +239,7 @@ impl Kis {
         let deadline = self.deadline();
         // At most 100 candles, which is what the venue returns at once.
         let (period, days) = if weekly { ("W", 7 * 99) } else { ("D", 139) };
-        let mut last = Date::of(Timestamp(pages.before.0 - 1));
+        let mut last = Date::of(Timestamp(pages.before().0 - 1));
         loop {
             let first = last.plus(-days);
             let first = if weekly { first.monday() } else { first };
@@ -289,7 +251,7 @@ impl Kis {
                 .with("FID_ORG_ADJ_PRC", "0");
             let rows: Vec<DayRow> = self.chart(DAILY, &query, deadline).await?;
             let page: Result<_, _> = rows.into_iter().map(|row| row.candle(weekly)).collect();
-            if !pages.add(page?) {
+            if !pages.add(page?) || pages.is_full() {
                 return Ok(pages.finish());
             }
             last = first.plus(-1);
@@ -391,12 +353,11 @@ impl MarketData for Kis {
     ) -> Result<Vec<Candle>, Error> {
         require_positive(request.limit)?;
         let code = self.code(id)?;
-        let pages = Pages {
+        let pages = Pages::new(
             // The venue takes whole seconds, so round up to the next one.
-            before: request.before.unwrap_or(Timestamp(self.now().0 + 1000)),
-            limit: request.limit,
-            newest_first: Vec::new(),
-        };
+            request.before.unwrap_or(Timestamp(self.now().0 + 1000)),
+            request.limit,
+        );
         match request.interval {
             Interval::M1 => self.minute_candles(code, pages).await,
             Interval::D1 => self.day_candles(code, false, pages).await,

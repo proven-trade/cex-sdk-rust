@@ -1,17 +1,17 @@
 //! Notices about the user's orders.
 
-use std::collections::HashMap;
 use std::fmt;
 
 use aes::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use cex_core::{Fill, Order, OrderRef, OrderStatus, Price, Qty, Side};
-use rust_decimal::Decimal;
+use cex_core::{Fill, OrderRef, Price, Qty, Side};
+use cex_krx::token::Issuer;
+use cex_krx::wire::positive;
+use cex_krx::{Date, Exchange, hub};
 use serde::Deserialize;
 
 use crate::client::{Account, Kis};
-use crate::time::Date;
-use crate::trade::{Exchange, Routing, order_number};
+use crate::trade::{Routing, order_number};
 
 pub(crate) const NOTICES: &str = "H0STCNI0";
 pub(crate) const NOTICES_PAPER: &str = "H0STCNI9";
@@ -44,63 +44,10 @@ impl Cipher {
     }
 }
 
-/// Reads a price or quantity. The connection is not protected, so anything can
-/// arrive, and sums of values without a limit could overflow.
-fn positive(text: &str) -> Option<Decimal> {
-    let value: Decimal = text.parse().ok()?;
-    (value > Decimal::ZERO && value < Decimal::from(1_000_000_000_000_i64)).then_some(value)
-}
-
 #[derive(Clone)]
 struct Execution {
     price: Price,
     qty: Qty,
-}
-
-/// What notices have said about the orders of a day.
-#[derive(Default)]
-pub(crate) struct Known {
-    date: Option<Date>,
-    orders: HashMap<String, Least>,
-}
-
-impl Known {
-    /// Forgets an order that the history does not confirm. A repeated or forged
-    /// notice must not hold back its later states.
-    pub(crate) fn forget(&mut self, number: &str) {
-        self.orders.remove(number);
-    }
-
-    pub(crate) fn about(&self, number: &str) -> Least {
-        self.orders.get(number).copied().unwrap_or_default()
-    }
-}
-
-/// How far an order has come at least.
-#[derive(Clone, Copy)]
-pub(crate) struct Least {
-    filled: Qty,
-    ended: bool,
-}
-
-impl Default for Least {
-    fn default() -> Self {
-        Self {
-            filled: Qty::ZERO,
-            ended: false,
-        }
-    }
-}
-
-impl Least {
-    /// Whether the history has caught up with the notices.
-    pub(crate) fn is_met_by(self, order: &Order) -> bool {
-        let open = matches!(
-            order.status,
-            OrderStatus::Accepted | OrderStatus::PartiallyFilled
-        );
-        order.filled >= self.filled && !(self.ended && open)
-    }
 }
 
 /// One notice. Which codes mean what is documented only for fills, so
@@ -179,11 +126,11 @@ impl Notice {
             && product.is_none_or(|product| product == account.product)
     }
 
-    pub(crate) fn reference(&self, client: &Kis, number: &str) -> OrderRef {
+    fn reference(&self, client: &Kis, number: &str) -> OrderRef {
         client.reference(&self.code, number, &self.routing)
     }
 
-    pub(crate) fn fill(&self, client: &Kis) -> Option<Fill> {
+    fn fill(&self, client: &Kis) -> Option<Fill> {
         let execution = self.execution.as_ref()?;
         Some(Fill {
             order: self.reference(client, &self.number),
@@ -196,28 +143,20 @@ impl Notice {
         })
     }
 
-    /// Adds what this says about the state of orders.
-    pub(crate) fn note(&self, known: &mut Known) {
-        if known.date != Some(self.date) {
-            // Order numbers start again.
-            *known = Known {
-                date: Some(self.date),
-                ..Known::default()
-            };
-        }
-        if let Some(execution) = &self.execution {
-            let least = known.orders.entry(self.number.clone()).or_default();
-            let sum = Qty::new(least.filled.get() + execution.qty.get());
-            // In case the venue repeats a notice.
-            least.filled = self.order_qty.map_or(sum, |qty| sum.min(qty));
-        }
-        if let Some(number) = &self.ended {
-            known.orders.entry(number.clone()).or_default().ended = true;
+    /// Returns what the venue-neutral part needs.
+    pub(crate) fn translate(self, client: &Kis) -> hub::Notice {
+        let affected = self.affected();
+        hub::Notice {
+            date: self.date,
+            fill: self.fill(client),
+            order_qty: self.order_qty,
+            affected: affected.iter().map(|n| self.reference(client, n)).collect(),
+            ended: self.ended,
         }
     }
 
     /// Returns the orders whose state may have changed.
-    pub(crate) fn affected(&self) -> Vec<String> {
+    fn affected(&self) -> Vec<String> {
         // A cancellation has its own number, but is no order.
         let own = (!self.cancels || self.original.is_none()).then(|| self.number.clone());
         // Fills of an amended order do not change the original.

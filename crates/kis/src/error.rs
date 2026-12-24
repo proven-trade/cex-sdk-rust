@@ -3,7 +3,6 @@
 use cex_core::{Error, ErrorKind};
 use cex_runtime::{Failure, Response};
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 
 /// The part that all responses share. Authentication has its own format.
 #[derive(Default, Deserialize)]
@@ -14,16 +13,6 @@ struct Body {
     msg1: Option<String>,
     error_code: Option<String>,
     error_description: Option<String>,
-}
-
-/// Reads a successful response.
-pub(crate) fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, Error> {
-    serde_json::from_slice(body).map_err(|error| {
-        // The error text itself can quote account data.
-        let (line, column) = (error.line(), error.column());
-        let message = format!("unexpected response at line {line}, column {column}");
-        Error::new(ErrorKind::Decode, message)
-    })
 }
 
 /// Fails unless the venue reports success. Its HTTP status is not enough.

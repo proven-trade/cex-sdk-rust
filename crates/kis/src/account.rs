@@ -3,12 +3,12 @@
 use cex_core::{
     AccountRead, Balance, Error, ErrorKind, InstrumentId, Money, Position, PositionRead, Price, Qty,
 };
+use cex_krx::wire::{MAX_PAGES, decode, too_many_pages};
 use cex_runtime::{Priority, Query};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
 use crate::client::{Account, Call, Kis};
-use crate::error::decode;
 
 const BALANCE: Call = Call {
     path: "/uapi/domestic-stock/v1/trading/inquire-balance",
@@ -20,8 +20,6 @@ const BUYING_POWER: Call = Call {
     live: "TTTC8908R",
     paper: Some("VTTC8908R"),
 };
-/// More pages than any account needs, in case the venue repeats itself.
-pub(crate) const MAX_PAGES: usize = 200;
 
 #[derive(Deserialize)]
 struct BalancePage {
@@ -163,9 +161,4 @@ impl PositionRead for Kis {
         }
         Err(too_many_pages())
     }
-}
-
-/// A partial result could be mistaken for a complete one.
-pub(crate) fn too_many_pages() -> Error {
-    Error::new(ErrorKind::Decode, "the result does not end")
 }

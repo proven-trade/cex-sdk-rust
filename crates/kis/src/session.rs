@@ -1,38 +1,32 @@
 //! Trading hours.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cex_core::{Error, InstrumentId, SessionState, Timestamp, TradingSessions};
+use cex_core::{Error, InstrumentId, SessionState, TradingSessions};
+use cex_krx::token::Issuer;
+use cex_krx::wire::decode;
+use cex_krx::{Date, OpenDays, session_state};
 use cex_runtime::{Priority, Query};
 use serde::Deserialize;
 use tokio::time::Instant;
 
 use crate::client::{Call, Environment, Kis};
-use crate::error::decode;
-use crate::time::Date;
 
 const HOLIDAYS: Call = Call {
     path: "/uapi/domestic-stock/v1/quotations/chk-holiday",
     live: "CTCA0903R",
     paper: None,
 };
-/// Regular session in minutes after midnight.
-const OPENING: i64 = 9 * 60;
-const CLOSING: i64 = 15 * 60 + 30;
 /// Pause after a failed query.
 const RETRY_INTERVAL: Duration = Duration::from_secs(60);
-
-/// Whether the market opens, by day.
-type Days = BTreeMap<Date, bool>;
 
 /// Last answer about holidays. The venue asks for one query per day.
 pub(crate) struct Calendar {
     fetched: Date,
     at: Instant,
     /// `None` after a failure.
-    days: Option<Arc<Days>>,
+    days: Option<Arc<OpenDays>>,
 }
 
 #[derive(Deserialize)]
@@ -47,7 +41,7 @@ struct Day {
 }
 
 impl Kis {
-    async fn open_days(&self) -> Option<Arc<Days>> {
+    async fn open_days(&self) -> Option<Arc<OpenDays>> {
         if self.inner.config.environment == Environment::Paper {
             return None;
         }
@@ -75,7 +69,7 @@ impl Kis {
         days
     }
 
-    async fn fetch_open_days(&self, from: Date) -> Result<Days, Error> {
+    async fn fetch_open_days(&self, from: Date) -> Result<OpenDays, Error> {
         let query = Query::new()
             .with("BASS_DT", from)
             .with("CTX_AREA_FK", "")
@@ -106,76 +100,10 @@ impl TradingSessions for Kis {
     async fn session(&self, id: &InstrumentId) -> Result<SessionState, Error> {
         let code = self.code(id)?;
         let days = self.open_days().await;
-        let state = state_at(self.now(), days.as_deref());
+        let state = session_state(self.now(), days.as_deref());
         if state == SessionState::Open && self.quote(code).await?.halted() {
             return Ok(SessionState::Halted);
         }
         Ok(state)
-    }
-}
-
-fn state_at(now: Timestamp, days: Option<&Days>) -> SessionState {
-    let today = Date::of(now);
-    let during = now >= today.at(OPENING) && now < today.at(CLOSING);
-    let open = if today.is_weekend() {
-        Some(false)
-    } else {
-        days.and_then(|days| days.get(&today).copied())
-    };
-    match open {
-        Some(true) if during => return SessionState::Open,
-        None if during => return SessionState::Unknown,
-        _ => {}
-    }
-    let next_open = days.and_then(|days| {
-        let mut openings = days
-            .iter()
-            .filter(|(_, open)| **open)
-            .map(|(day, _)| day.at(OPENING));
-        openings.find(|opening| *opening > now)
-    });
-    SessionState::Closed { next_open }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn day(text: &str) -> Date {
-        Date::parse(text).unwrap()
-    }
-
-    #[test]
-    fn follows_the_calendar() {
-        // Tuesday, a holiday on Wednesday, and Thursday.
-        let days = Days::from([
-            (day("20231114"), true),
-            (day("20231115"), false),
-            (day("20231116"), true),
-        ]);
-        let closed = |next| SessionState::Closed {
-            next_open: Some(day(next).at(OPENING)),
-        };
-        for (date, minutes, state) in [
-            ("20231114", 539, closed("20231114")),
-            ("20231114", 540, SessionState::Open),
-            ("20231114", 929, SessionState::Open),
-            ("20231114", 930, closed("20231116")),
-            ("20231115", 600, closed("20231116")),
-        ] {
-            let now = day(date).at(minutes);
-            assert_eq!(state_at(now, Some(&days)), state, "{date} {minutes}");
-        }
-    }
-
-    #[test]
-    fn does_not_guess() {
-        let closed = SessionState::Closed { next_open: None };
-        let friday = day("20231117");
-        for days in [None, Some(&Days::new())] {
-            assert_eq!(state_at(friday.at(600), days), SessionState::Unknown);
-            assert_eq!(state_at(friday.at(500), days), closed);
-            assert_eq!(state_at(friday.plus(1).at(600), days), closed);
-        }
     }
 }

@@ -4,22 +4,28 @@ use std::fmt;
 use std::ops::Range;
 
 use cex_core::Timestamp;
+use cex_runtime::{Clock, Response};
+use tokio::time::Instant;
 
 const DAY: i64 = 24 * HOUR;
 const HOUR: i64 = 60 * 60 * 1000;
 const OFFSET: i64 = 9 * HOUR;
+/// Difference to the clock of a venue that is worth correcting. Its responses
+/// show whole seconds and take a moment to arrive.
+const CLOCK_ERROR: i64 = 2_000;
 
 /// Calendar day in Korea.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct Date(i64);
+pub struct Date(i64);
 
 impl Date {
-    pub(crate) fn of(time: Timestamp) -> Self {
+    /// Returns the day of a time.
+    pub fn of(time: Timestamp) -> Self {
         Self(time.0.saturating_add(OFFSET).div_euclid(DAY))
     }
 
     /// Reads `YYYYMMDD`.
-    pub(crate) fn parse(text: &str) -> Option<Self> {
+    pub fn parse(text: &str) -> Option<Self> {
         if text.len() != 8 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
         }
@@ -35,26 +41,30 @@ impl Date {
         (date.to_string() == text).then_some(date)
     }
 
-    pub(crate) fn plus(self, days: i64) -> Self {
+    /// Adds days.
+    #[must_use]
+    pub fn plus(self, days: i64) -> Self {
         Self(self.0 + days)
     }
 
     /// Returns the Monday of the same week.
-    pub(crate) fn monday(self) -> Self {
+    #[must_use]
+    pub fn monday(self) -> Self {
         Self(self.0 - (self.0 + 3).rem_euclid(7))
     }
 
-    pub(crate) fn is_weekend(self) -> bool {
+    /// Whether it is a Saturday or Sunday.
+    pub fn is_weekend(self) -> bool {
         self.0 - self.monday().0 >= 5
     }
 
     /// Returns the time so many minutes after midnight.
-    pub(crate) fn at(self, minutes: i64) -> Timestamp {
+    pub fn at(self, minutes: i64) -> Timestamp {
         Timestamp(self.0 * DAY - OFFSET + minutes * 60_000)
     }
 
     /// Adds a time of day in the form `HHMMSS`.
-    pub(crate) fn time(self, text: &str) -> Option<Timestamp> {
+    pub fn time(self, text: &str) -> Option<Timestamp> {
         if text.len() != 6 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
         }
@@ -83,7 +93,7 @@ impl fmt::Display for Date {
 }
 
 /// Reads the `Date` header of a response, `Wed, 21 Oct 2026 07:28:00 GMT`.
-pub(crate) fn http_date(text: &str) -> Option<Timestamp> {
+pub fn http_date(text: &str) -> Option<Timestamp> {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
@@ -95,8 +105,18 @@ pub(crate) fn http_date(text: &str) -> Option<Timestamp> {
     (parts.next() == Some("GMT")).then(|| Timestamp(time.0 + OFFSET))
 }
 
+/// Corrects a clock when it differs from the one of the venue that sent a
+/// response. Finding an order again depends on its time.
+pub fn correct_clock(clock: &Clock, response: &Response) {
+    let time = response.header("date").and_then(http_date);
+    if let Some(time) = time.filter(|time| (time.0 - clock.now().0).abs() > CLOCK_ERROR) {
+        tracing::warn!("the local clock differs from the venue's, following the latter");
+        clock.sync(time, Instant::now());
+    }
+}
+
 /// Returns the time of day as `HHMMSS`.
-pub(crate) fn time_of_day(time: Timestamp) -> String {
+pub fn time_of_day(time: Timestamp) -> String {
     let seconds = (time.0.saturating_add(OFFSET)).rem_euclid(DAY) / 1000;
     format!(
         "{:02}{:02}{:02}",

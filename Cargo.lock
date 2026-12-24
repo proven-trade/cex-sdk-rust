@@ -218,9 +218,25 @@ dependencies = [
  "base64",
  "cbc",
  "cex-core",
+ "cex-krx",
  "cex-runtime",
  "cex-testkit",
  "encoding_rs",
+ "futures-util",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "zip",
+]
+
+[[package]]
+name = "cex-krx"
+version = "0.0.0"
+dependencies = [
+ "cex-core",
+ "cex-runtime",
  "fastrand",
  "futures-util",
  "rust_decimal",
@@ -230,7 +246,6 @@ dependencies = [
  "sha2",
  "tokio",
  "tracing",
- "zip",
 ]
 
 [[package]]
