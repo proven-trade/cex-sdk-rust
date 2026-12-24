@@ -40,6 +40,7 @@ pub struct Row {
 struct State {
     rows: Vec<Row>,
     fault: Option<Fault>,
+    excludes_first: bool,
 }
 
 pub struct Broker {
@@ -55,7 +56,7 @@ impl Broker {
         let server = venue(move |id, body, request| {
             let mut state = shared.lock().unwrap();
             if id == "kt00007" {
-                return history(&state.rows, body, request.header("next-key"));
+                return history(&state, body, request.header("next-key"));
             }
             let fault = state.fault.take();
             if let Some(Fault::RespondInstead(status, body)) = fault {
@@ -79,6 +80,11 @@ impl Broker {
     /// Changes the row with this number.
     pub fn edit(&self, number: usize, change: impl FnOnce(&mut Row)) {
         change(&mut self.state.lock().unwrap().rows[number - 1]);
+    }
+
+    /// Lists only orders after the requested number.
+    pub fn exclude_first_number(&self) {
+        self.state.lock().unwrap().excludes_first = true;
     }
 
     pub fn row_count(&self) -> usize {
@@ -156,13 +162,15 @@ fn change(rows: &mut Vec<Row>, id: &str, body: &Value, (date, time): (&str, &str
     Reply::new(200, body.to_string())
 }
 
-fn history(rows: &[Row], body: &Value, key: Option<&str>) -> Reply {
+fn history(state: &State, body: &Value, key: Option<&str>) -> Reply {
     let text = |name: &str| body[name].as_str().unwrap();
     assert_eq!((text("stk_bond_tp"), text("sell_tp")), ("1", "0"));
     // Two rows per page.
     let skip: usize = key.map_or(0, |key| key.parse().unwrap());
     let first: usize = text("fr_ord_no").parse().unwrap_or(0);
-    let listed: Vec<Value> = rows
+    let first = first + usize::from(state.excludes_first && first > 0);
+    let listed: Vec<Value> = state
+        .rows
         .iter()
         .enumerate()
         .filter(|(index, row)| {

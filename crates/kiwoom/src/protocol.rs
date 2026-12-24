@@ -2,15 +2,18 @@
 
 use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
+use std::time::Duration;
 
-use cex_core::{Error, ErrorKind, InstrumentId, MarketEvent};
+use cex_core::{Error, ErrorKind, InstrumentId, MarketEvent, Order, OrderRef};
 use cex_krx::Token;
 use cex_krx::hub::{Action, Actions, Protocol, Request, Subject, Topic};
 use cex_krx::token::{self, Issuer};
+use cex_runtime::Priority;
 use cex_runtime::ws::WsTarget;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 use crate::client::Kiwoom;
 use crate::error::{concerns_token, refusal};
@@ -51,6 +54,7 @@ struct Pending {
     topics: Vec<Topic>,
     /// How many topics were sent.
     size: usize,
+    at: Instant,
 }
 
 pub(crate) struct Messages {
@@ -104,6 +108,7 @@ impl Messages {
         self.pending = Some(Pending {
             request,
             size: topics.len(),
+            at: Instant::now(),
             topics,
         });
     }
@@ -202,6 +207,15 @@ impl Protocol for Messages {
 
     fn client(&self) -> &Kiwoom {
         &self.client
+    }
+
+    async fn look_up(client: &Kiwoom, order: &OrderRef) -> Result<Order, Error> {
+        client.fetch_order(order, Priority::Query).await
+    }
+
+    fn is_stuck(&self, patience: Duration) -> bool {
+        let pending = self.pending.as_ref();
+        pending.is_some_and(|pending| pending.at.elapsed() >= patience)
     }
 
     fn check(topics: &HashSet<Topic>) -> Result<(), Error> {

@@ -313,6 +313,32 @@ impl Kis {
         let number = order_number(order.order_id.as_str());
         Ok(rows.lookup_number(number.as_deref()))
     }
+
+    /// Fetches the current state of an order.
+    pub(crate) async fn fetch_order(
+        &self,
+        order: &OrderRef,
+        priority: Priority,
+    ) -> Result<Order, Error> {
+        let date = Routing::of(order)?.date;
+        let code = self.code(&order.instrument)?;
+        let missing = || Error::new(ErrorKind::NotFound, "the venue does not list this order");
+        let number = order_number(order.order_id.as_str()).ok_or_else(missing)?;
+        let days = (date, date);
+        let filter = Filter {
+            number: &number,
+            ..Filter::product(code)
+        };
+        let mut rows = self.history(days, filter, priority).await?;
+        let row = rows.find(Some(&number)).ok_or_else(missing)?;
+        if row.may_be_replaced() {
+            // Only the other orders of the day tell what took over.
+            let filter = Filter::product(code);
+            rows = self.history(days, filter, priority).await?;
+        }
+        let row = rows.find(Some(&number)).ok_or_else(missing)?;
+        Ok(rows.order(row))
+    }
 }
 
 impl OrderEntry for Kis {
@@ -386,24 +412,7 @@ impl OrderAmend for Kis {
 
 impl OrderQuery for Kis {
     async fn order(&self, order: &OrderRef) -> Result<Order, Error> {
-        let date = Routing::of(order)?.date;
-        let code = self.code(&order.instrument)?;
-        let missing = || Error::new(ErrorKind::NotFound, "the venue does not list this order");
-        let number = order_number(order.order_id.as_str()).ok_or_else(missing)?;
-        let days = (date, date);
-        let filter = Filter {
-            number: &number,
-            ..Filter::product(code)
-        };
-        let mut rows = self.history(days, filter, Priority::Order).await?;
-        let row = rows.find(Some(&number)).ok_or_else(missing)?;
-        if row.may_be_replaced() {
-            // Only the other orders of the day tell what took over.
-            let filter = Filter::product(code);
-            rows = self.history(days, filter, Priority::Order).await?;
-        }
-        let row = rows.find(Some(&number)).ok_or_else(missing)?;
-        Ok(rows.order(row))
+        self.fetch_order(order, Priority::Order).await
     }
 
     async fn open_orders(&self, id: Option<&InstrumentId>) -> Result<Vec<Order>, Error> {

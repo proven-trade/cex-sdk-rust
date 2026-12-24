@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use cex_core::{Error, ErrorKind, InstrumentId, MarketEvent};
+use cex_core::{Error, ErrorKind, InstrumentId, MarketEvent, Order, OrderRef};
 use cex_krx::hub::{Action, Actions, Protocol, Request, Subject, Topic};
 use cex_krx::wire::decode;
 use cex_runtime::ws::WsTarget;
@@ -87,8 +87,8 @@ pub(crate) struct Messages {
     approval: String,
     /// Key of the order notices.
     cipher: Option<Cipher>,
-    /// Whether the notices were requested and their key is still missing.
-    wants_key: bool,
+    /// User whose notices were requested, while their key is still missing.
+    wants_key: Option<String>,
 }
 
 impl Messages {
@@ -97,7 +97,7 @@ impl Messages {
             client,
             approval: String::new(),
             cipher: None,
-            wants_key: false,
+            wants_key: None,
         }
     }
 
@@ -150,15 +150,17 @@ impl Messages {
     ) {
         // The connection is not protected, so only the answer to an open
         // request may bring a key.
-        if is_notice(id) && self.wants_key {
+        if is_notice(id) && self.wants_key.as_ref() == Some(&key) {
             // A repeated registration can come without the key.
             let new = cipher.filter(Cipher::is_usable);
             self.cipher = new.or(self.cipher.take());
-            self.wants_key = self.cipher.is_none();
+            if self.cipher.is_some() {
+                self.wants_key = None;
+            }
         }
         // Without the key the notices cannot be read. The time limit ends the
         // wait.
-        if !(is_notice(id) && self.wants_key) {
+        if !(is_notice(id) && self.wants_key.is_some()) {
             actions.push_back(Action::Confirmed(id, key));
         }
     }
@@ -256,6 +258,10 @@ impl Protocol for Messages {
         &self.client
     }
 
+    async fn look_up(client: &Kis, order: &OrderRef) -> Result<Order, Error> {
+        client.fetch_order(order, Priority::Query).await
+    }
+
     fn check(topics: &HashSet<Topic>) -> Result<(), Error> {
         if topics.len() <= MAX_TOPICS {
             return Ok(());
@@ -272,7 +278,7 @@ impl Protocol for Messages {
 
     fn open(&mut self, actions: &mut Actions) {
         self.cipher = None;
-        self.wants_key = false;
+        self.wants_key = None;
         actions.push_back(Action::Ready);
     }
 
@@ -283,7 +289,7 @@ impl Protocol for Messages {
         };
         for topic in topics {
             if is_notice(topic.id) {
-                self.wants_key = request == Request::Register;
+                self.wants_key = (request == Request::Register).then(|| topic.key.clone());
             }
             let message = json!({
                 "header": {

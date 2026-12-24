@@ -568,3 +568,69 @@ async fn does_not_mistake_an_old_answer() {
     socket.send(trade("000660", "+3")).await;
     assert_eq!(price(next(&mut again).await), "3");
 }
+
+/// Otherwise one lost answer would keep all later streams from starting.
+#[tokio::test]
+async fn recovers_from_a_registration_without_an_answer() {
+    let server = server().await;
+    let client = quick(&server);
+    let serve = async {
+        let mut socket = login(&server).await;
+        confirm(&mut socket, "0B:005930").await;
+        socket
+    };
+    let (first, mut socket) = tokio::join!(trades(&client, &["005930"]), serve);
+    let mut first = first.unwrap();
+    let serve = registration(&mut socket, "REG");
+    let (second, _) = tokio::join!(trades(&client, &["000660"]), serve);
+    assert_eq!(second.err().unwrap().kind, ErrorKind::Timeout);
+    let mut socket = login(&server).await;
+    confirm(&mut socket, "0B:005930").await;
+    let serve = confirm(&mut socket, "0B:035720");
+    let (third, ()) = tokio::join!(trades(&client, &["035720"]), serve);
+    third.map(drop).unwrap();
+    for reason in [GapReason::Disconnected, GapReason::Reconnected] {
+        let instrument = None;
+        assert_eq!(
+            next(&mut first).await,
+            MarketEvent::Gap { reason, instrument }
+        );
+    }
+}
+
+/// The history answers one request per second, which updates need as well.
+#[tokio::test]
+async fn updates_do_not_hold_back_other_queries() {
+    let (date, time) = korean(cex_runtime::Clock::new().now());
+    let broker = Broker::start(date, time).await;
+    let mut config = config(&broker.server, Environment::Live);
+    config.requests_per_second = None;
+    config.timeout = Duration::from_secs(4);
+    let client = Kiwoom::new(config).unwrap();
+    let (price, qty) = ("70000".parse().unwrap(), "100".parse().unwrap());
+    let request = OrderRequest::limit(Side::Buy, PositionEffect::Open, price, qty);
+    let placed = client.place(&instrument(), request).await;
+    assert!(matches!(placed, SubmitOutcome::Accepted(_)));
+    let serve = async {
+        let mut socket = login(&broker.server).await;
+        confirm(&mut socket, "00:").await;
+        socket
+    };
+    let (events, mut socket) = tokio::join!(client.order_events(), serve);
+    let _events = events.unwrap();
+    let fills = async {
+        loop {
+            socket.send(notice(&[])).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let ask = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        client.open_orders(None).await
+    };
+    let open = tokio::select! {
+        open = ask => open,
+        () = fills => unreachable!("the loop does not end"),
+    };
+    assert_eq!(open.unwrap().len(), 1);
+}

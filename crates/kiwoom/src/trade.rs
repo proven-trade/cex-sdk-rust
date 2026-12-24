@@ -281,6 +281,35 @@ impl Kiwoom {
         let number = order_number(order.order_id.as_str());
         Ok(rows.await?.lookup_number(number.as_deref()))
     }
+
+    /// Fetches the current state of an order.
+    pub(crate) async fn fetch_order(
+        &self,
+        order: &OrderRef,
+        priority: Priority,
+    ) -> Result<Order, Error> {
+        let date = Routing::of(order)?.date;
+        let code = self.code(&order.instrument)?;
+        let missing = || Error::new(ErrorKind::NotFound, "the venue does not list this order");
+        let number = order_number(order.order_id.as_str()).ok_or_else(missing)?;
+        // Amendments and cancellations have later numbers, so this includes
+        // them.
+        let filter = Filter {
+            from: &number,
+            ..Filter::product(code)
+        };
+        let days = (date, date);
+        let rows = self.history(self.deadline(), days, filter, priority);
+        let mut rows = rows.await?;
+        if rows.find(Some(&number)).is_none() {
+            // In case the list starts after that number.
+            let filter = Filter::product(code);
+            let all = self.history(self.deadline(), days, filter, priority);
+            rows = all.await?;
+        }
+        let row = rows.find(Some(&number)).ok_or_else(missing)?;
+        Ok(rows.order(row))
+    }
 }
 
 impl OrderEntry for Kiwoom {
@@ -307,7 +336,8 @@ impl OrderEntry for Kiwoom {
                 side: request.side,
                 kind: request.kind,
                 qty: request.qty,
-                venue_kind: Some(kind.code.into()),
+                // The history might not show that an order was IOC or FOK.
+                venue_kind: (kind.tif == TimeInForce::Day).then(|| kind.code.into()),
             },
             client_order_id: None,
             created_at: now,
@@ -357,21 +387,7 @@ impl OrderAmend for Kiwoom {
 
 impl OrderQuery for Kiwoom {
     async fn order(&self, order: &OrderRef) -> Result<Order, Error> {
-        let date = Routing::of(order)?.date;
-        let code = self.code(&order.instrument)?;
-        let missing = || Error::new(ErrorKind::NotFound, "the venue does not list this order");
-        let number = order_number(order.order_id.as_str()).ok_or_else(missing)?;
-        // Amendments and cancellations have later numbers, so this includes
-        // them.
-        let filter = Filter {
-            from: &number,
-            ..Filter::product(code)
-        };
-        let days = (date, date);
-        let rows = self.history(self.deadline(), days, filter, Priority::Order);
-        let rows = rows.await?;
-        let row = rows.find(Some(&number)).ok_or_else(missing)?;
-        Ok(rows.order(row))
+        self.fetch_order(order, Priority::Order).await
     }
 
     async fn open_orders(&self, id: Option<&InstrumentId>) -> Result<Vec<Order>, Error> {
@@ -386,7 +402,8 @@ impl OrderQuery for Kiwoom {
         Ok(open.map(|row| rows.order(row)).collect())
     }
 
-    /// Fetches what was filled, as one entry per order with the average price.
+    /// Fetches what was filled, as one entry per order with the average price
+    /// and the time of the order.
     /// Orders placed earlier on the first day are included, since it is unknown
     /// when they were filled. Single executions come from
     /// [`cex_core::OrderEvents`].

@@ -12,7 +12,7 @@ use tokio::time::Instant;
 
 use crate::client::{Call, Environment, Kiwoom};
 use crate::trade::{Kind, Routing, order_number};
-use crate::wire::{as_price, as_qty, plain_code, unexpected};
+use crate::wire::{as_price, as_qty, plain_code, qty, unexpected};
 
 const HISTORY: Call = Call::new("/api/dostk/acnt", "kt00007", 1);
 
@@ -76,6 +76,9 @@ struct Wire {
     cntr_uv: Price,
     #[serde(deserialize_with = "as_qty")]
     ord_remnq: Qty,
+    /// Quantity of a confirmed change.
+    #[serde(default)]
+    cnfm_qty: String,
     /// Whether this amends or cancels, such as `정정확인`.
     #[serde(default)]
     mdfy_cncl: String,
@@ -89,6 +92,33 @@ pub(crate) fn side(name: &str) -> Option<Side> {
         (true, false) => Some(Side::Buy),
         (false, true) => Some(Side::Sell),
         _ => None,
+    }
+}
+
+impl Wire {
+    /// Returns the order that this has certainly changed, and how much of it.
+    /// `None` means all that was left.
+    fn confirmed_change(&self) -> Option<(String, Option<Qty>)> {
+        let original = order_number(&self.ori_ord)?;
+        let confirmed = self.mdfy_cncl.contains("확인") && !self.acpt_tp.contains("거부");
+        let size = self.ord_qty.max(qty(&self.cnfm_qty)?);
+        confirmed.then_some((original, Some(size).filter(|size| *size > Qty::ZERO)))
+    }
+}
+
+/// Corrects orders that still show what a change has taken from them. Whether
+/// the venue reduces the rest of the original is not documented, but the parts
+/// of an order cannot be more than the whole.
+fn settle(rows: &mut [Row], changes: &[(Date, String, Option<Qty>)]) {
+    for (date, original, size) in changes {
+        let mut originals = rows.iter_mut();
+        let row = originals.find(|row| row.date == *date && row.number == *original);
+        if let Some(row) = row
+            && size
+                .is_none_or(|size| row.filled.get() + row.rest.get() + size.get() > row.qty.get())
+        {
+            row.rest = Qty::ZERO;
+        }
     }
 }
 
@@ -165,6 +195,7 @@ impl Kiwoom {
             Which::Filled => "4",
         };
         let mut rows = Vec::new();
+        let mut changes = Vec::new();
         let mut seen = HashSet::new();
         let mut date = first;
         while date <= last {
@@ -184,6 +215,8 @@ impl Kiwoom {
                 .into_iter()
                 .flat_map(|page| page.acnt_ord_cntr_prps_dtl);
             for wire in wires {
+                let change = wire.confirmed_change();
+                changes.extend(change.map(|(original, size)| (date, original, size)));
                 let row = self.row(date, wire)?;
                 if seen.insert((date, row.number.clone())) {
                     rows.push(row);
@@ -194,6 +227,7 @@ impl Kiwoom {
                 date = date.plus(1);
             }
         }
+        settle(&mut rows, &changes);
         rows.sort_by(|a, b| (a.date, &a.number).cmp(&(b.date, &b.number)));
         Ok(Rows::new(rows, self.today()))
     }

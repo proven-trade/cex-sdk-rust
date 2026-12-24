@@ -707,3 +707,26 @@ async fn remembers_notices_when_a_lookup_fails() {
     };
     assert_eq!(order.filled.to_string(), "2");
 }
+
+/// Only the answer to the request itself may bring the key.
+#[tokio::test]
+async fn ignores_the_key_of_another_registration() {
+    let server = server().await;
+    let client = client(&server);
+    let serve = async {
+        let mut socket = server.accept().await;
+        let (_, id, key) = request(&mut socket).await;
+        let other = json!({
+            "header": {"tr_id": id, "tr_key": "someone-else", "encrypt": "N"},
+            "body": {"rt_cd": "0", "msg_cd": "OPSP0000", "msg1": "message",
+                "output": {"iv": "0".repeat(16), "key": "0".repeat(32)}},
+        });
+        socket.send(other.to_string()).await;
+        respond(&mut socket, &id, &key, "OPSP0000").await;
+        socket.send(notice(&[])).await;
+        socket
+    };
+    let (events, _socket) = tokio::join!(client.order_events(), serve);
+    let event = next(&mut events.unwrap()).await;
+    assert!(matches!(event, OrderEvent::Fill(_)), "{event:?}");
+}

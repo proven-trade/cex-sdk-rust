@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use cex_core::{
-    Error, ErrorKind, EventStream, Fill, GapReason, MarketEvent, Order, OrderEvent, OrderQuery,
-    OrderRef, OrderStatus, Qty,
+    Error, ErrorKind, EventStream, Fill, GapReason, MarketEvent, Order, OrderEvent, OrderRef,
+    OrderStatus, Qty,
 };
 use cex_runtime::ws::{
     self, Outbox, Subscribed, WsConfig, WsHandle, WsHandler, WsMessage, WsTarget,
@@ -91,10 +91,23 @@ pub type Actions = VecDeque<Action>;
 /// The messages of a venue.
 pub trait Protocol: Send + 'static {
     /// Looks up orders after a notice.
-    type Client: OrderQuery + Clone + Send + Sync + 'static;
+    type Client: Clone + Send + Sync + 'static;
 
     /// Returns the client.
     fn client(&self) -> &Self::Client;
+
+    /// Fetches an order after a notice. This must not take precedence over the
+    /// caller's own queries, since there can be many notices.
+    fn look_up(
+        client: &Self::Client,
+        order: &OrderRef,
+    ) -> impl Future<Output = Result<Order, Error>> + Send;
+
+    /// Whether a request has waited this long for its answer and holds back
+    /// others. Causes a new connection.
+    fn is_stuck(&self, _patience: Duration) -> bool {
+        false
+    }
 
     /// Checks whether one connection may have so many topics.
     ///
@@ -735,7 +748,7 @@ impl<P: Protocol> Session<P> {
         let client = self.protocol.client().clone();
         let least = self.known.about(order.order_id.as_str());
         out.run(async move {
-            let result = find(&client, &order, least).await;
+            let result = find::<P>(&client, &order, least).await;
             Command::Looked(Box::new((order, result)))
         });
     }
@@ -749,10 +762,14 @@ impl<P: Protocol> Session<P> {
 
 /// Fetches an order. A notice can be faster than the history, and a state from
 /// before it must not pass for the current one.
-async fn find<C: OrderQuery>(client: &C, order: &OrderRef, least: Least) -> Result<Order, Error> {
+async fn find<P: Protocol>(
+    client: &P::Client,
+    order: &OrderRef,
+    least: Least,
+) -> Result<Order, Error> {
     let mut pause = LOOKUP_PAUSE;
     for attempt in 1.. {
-        let error = match client.order(order).await {
+        let error = match P::look_up(client, order).await {
             Ok(order) if least.is_met_by(&order) => return Ok(order),
             Ok(_) => {
                 let message = "the history has not caught up with a notice";
@@ -854,7 +871,7 @@ impl<P: Protocol> WsHandler for Session<P> {
             sent.is_some_and(|sent| !sent.confirmed && sent.at.elapsed() >= self.patience)
         });
         let stuck = self.opening.is_some_and(|at| at.elapsed() >= self.patience);
-        let result = match late || stuck {
+        let result = match late || stuck || self.protocol.is_stuck(self.patience) {
             true => {
                 let message = "the venue did not confirm a request";
                 Err(Error::new(ErrorKind::Unavailable, message))

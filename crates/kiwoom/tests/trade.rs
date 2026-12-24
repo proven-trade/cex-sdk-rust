@@ -196,6 +196,10 @@ async fn finds_an_order_whose_response_was_lost() {
             r#"{"return_code":1,"return_msg":"[1999:예기치 못한 에러]"}"#,
         ),
         Fault::RespondAfter(200, r#"{"return_code":20,"return_msg":"알 수 없는 이유"}"#),
+        Fault::RespondAfter(
+            200,
+            r#"{"return_code":1,"return_msg":"[1507:목록에 없는 코드]"}"#,
+        ),
         Fault::RespondAfter(504, "<html>"),
     ] {
         let (broker, client) = broker().await;
@@ -406,4 +410,68 @@ async fn does_not_guess_the_exchange() {
     broker.edit(1, |row| row.exchange = "NXT".into());
     let open = client.open_orders(Some(&samsung())).await.unwrap();
     accepted(client.cancel(&open[0].reference).await);
+}
+
+/// Whether the history shows the duration in the name is not documented.
+/// Overlooking an order would invite sending it twice.
+#[tokio::test]
+async fn finds_immediate_orders_without_their_duration() {
+    for (kind, name) in [
+        (buy().kind, "보통"),
+        (OrderKind::Market, "시장가"),
+        (OrderKind::Market, "보통"),
+    ] {
+        let (broker, client) = broker().await;
+        broker.inject(Fault::LoseResponse);
+        let request = OrderRequest {
+            kind,
+            tif: TimeInForce::Ioc,
+            ..buy()
+        };
+        let SubmitOutcome::Unknown(ticket) = client.place(&instrument(), request).await else {
+            panic!("the response was lost");
+        };
+        broker.edit(1, |row| row.kind = name);
+        let lookup = client.lookup(&ticket).await.unwrap();
+        // A limit order is never a market order.
+        let expected = (kind == OrderKind::Market) == (name == "시장가");
+        assert_eq!(matches!(lookup, Lookup::Found { .. }), expected, "{name}");
+    }
+}
+
+/// Whether the original order still shows its quantity is not documented.
+#[tokio::test]
+async fn believes_a_confirmed_change_more_than_an_old_rest() {
+    for filled in [0, 4] {
+        let (broker, client) = broker().await;
+        let ack = placed(&client).await;
+        broker.edit(1, |row| (row.filled, row.rest) = (filled, 10 - filled));
+        accepted(client.cancel(&ack.order).await);
+        broker.edit(1, |row| row.rest = 10 - filled);
+        let order = client.order(&ack.order).await.unwrap();
+        assert_eq!(order.status, OrderStatus::Canceled);
+        // Not confirmed yet.
+        broker.edit(2, |row| row.change = "취소");
+        let order = client.order(&ack.order).await.unwrap();
+        assert_ne!(order.status, OrderStatus::Canceled);
+        // Somebody has canceled only a part elsewhere.
+        broker.edit(2, |row| {
+            (row.change, row.qty, row.confirmed) = ("취소확인", 3, 3)
+        });
+        broker.edit(1, |row| row.rest = 7 - filled);
+        let order = client.order(&ack.order).await.unwrap();
+        assert_eq!(order.status == OrderStatus::Accepted, filled == 0);
+        assert_eq!(order.status == OrderStatus::PartiallyFilled, filled == 4);
+    }
+}
+
+/// The documentation does not say whether the list includes the number it
+/// starts with.
+#[tokio::test]
+async fn finds_an_order_when_the_list_starts_after_its_number() {
+    let (broker, client) = broker().await;
+    let ack = placed(&client).await;
+    broker.exclude_first_number();
+    let order = client.order(&ack.order).await.unwrap();
+    assert_eq!(order.reference, ack.order);
 }

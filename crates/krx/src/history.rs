@@ -125,10 +125,13 @@ impl Row {
         };
         // Codes the adapter does not use may be another name for the same
         // thing.
-        let same_kind = match (self.kind, venue_kind) {
-            (Some(_), Some(code)) => self.venue_kind == *code,
-            _ => true,
-        };
+        let is_market = |kind: OrderKind| matches!(kind, OrderKind::Market);
+        let same_kind = self.kind.is_none_or(|own| {
+            let same_code = venue_kind
+                .as_ref()
+                .is_none_or(|code| self.venue_kind == *code);
+            is_market(own) == is_market(*kind) && same_code
+        });
         self.original.is_none()
             && self.side == *side
             && self.qty == *qty

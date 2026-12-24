@@ -81,8 +81,9 @@ pub(crate) fn check_change(response: &Response) -> Result<(), Failure> {
     check(response).map_err(|error| {
         let code = error.venue_code.as_deref();
         let definite = match code.and_then(|code| code.parse().ok()) {
-            Some(1501..=1518 | 1687 | 1700..=1702 | 1901..=1904) => true,
-            Some(8001..=8050 | 8103 | 8104 | 8200) => true,
+            Some(1501 | 1504 | 1505 | 1511..=1518 | 1687 | 1700..=1702 | 1901..=1904) => true,
+            Some(8001..=8003 | 8005 | 8006 | 8009..=8012 | 8015 | 8016 | 8020) => true,
+            Some(8030 | 8031 | 8040 | 8050 | 8103 | 8104 | 8200) => true,
             // The limit is checked before anything else.
             _ => error.kind == ErrorKind::RateLimited,
         };
